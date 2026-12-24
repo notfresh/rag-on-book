@@ -16,6 +16,12 @@
     "part-iii.md"
   ],
   "meta": {
-    "kind": "chapter"
+    "kind": "chapter",
+    "suggestions": [
+      "第8章讲了什么？",
+      "弱隔离级别有哪些？",
+      "两阶段提交有什么问题？",
+      "LSM 树和 B+ 树的区别？"
+    ]
   }
 }

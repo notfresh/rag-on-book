@@ -25,10 +25,12 @@ from threading import Lock
 # 让 ask.py 能被 import
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from flask import Flask, request, jsonify, render_template_string
+from flask import Flask, request, jsonify, render_template_string, Response
 
 import ask
 import books as books_mod
+import shares
+import share_page
 from index import ENCODE_THREADS
 
 app = Flask(__name__)
@@ -108,12 +110,13 @@ def add_message(sid: str, role: str, content: str, hits: list | None = None, llm
 def get_messages(sid: str) -> list[dict]:
     with _db() as c:
         rows = c.execute(
-            "SELECT role, content, hits, llm_ms, ts FROM messages WHERE session_id=? ORDER BY id",
+            "SELECT id, role, content, hits, llm_ms, ts FROM messages WHERE session_id=? ORDER BY id",
             (sid,),
         ).fetchall()
     out = []
     for r in rows:
         out.append({
+            "id": r["id"],          # 分享要按消息 id 选轮次，前端必须拿得到
             "role": r["role"],
             "content": r["content"],
             "hits": json.loads(r["hits"] or "[]"),
@@ -812,6 +815,95 @@ def api_session(sid):
     })
 
 
+# ---------- 分享快照（只读副本，独立于原会话） ----------
+# 三个 handler 都写成**普通函数**，由 web.py 和 ragbook-agent/server.py 各自
+# 用 @route 挂载。逻辑只此一份，server.py 不复制函数体
+# （这是修 rename/source 路由漂移时定下的做法）。
+
+def share_create():
+    """POST /api/share {session_id, message_ids:[...]} → {token, url}
+
+    快照在**创建时**就把内容和引用整段拷进 shares.db，
+    之后原会话删了、改了都不影响分享页。
+    """
+    d = request.get_json(silent=True) or {}
+    sid = (d.get("session_id") or "").strip()
+    ids = d.get("message_ids") or []
+    if not sid or not ids:
+        return jsonify({"error": "session_id 和 message_ids 必填"}), 400
+
+    with _db() as c:
+        sess = c.execute("SELECT title, book FROM sessions WHERE id=?", (sid,)).fetchone()
+        rows = c.execute(
+            "SELECT id, role, content, hits, llm_ms FROM messages WHERE session_id=? ORDER BY id",
+            (sid,),
+        ).fetchall()
+    if not rows:
+        return jsonify({"error": "会话不存在或为空"}), 404
+
+    want = set()
+    for i in ids:
+        try:
+            want.add(int(i))
+        except (TypeError, ValueError):
+            return jsonify({"error": f"message_ids 里有非法值: {i!r}"}), 400
+    picked = [r for r in rows if r["id"] in want]
+    if not picked:
+        return jsonify({"error": "选中的轮次不在这段会话里"}), 400
+
+    payload = [{
+        "role": r["role"],
+        "content": r["content"],
+        "hits": json.loads(r["hits"] or "[]"),
+        "llm_ms": r["llm_ms"],
+    } for r in picked]
+    title = ((sess["title"] if sess else "") or "").strip() or "读书问答"
+    book_id = (sess["book"] if sess else "") or ""
+    # 存书名而不是书 id —— 分享页要给人看，不是给程序看
+    book = book_id
+    if book_id:
+        try:
+            book = books_mod.get_book(book_id).get("title") or book_id
+        except Exception:
+            book = book_id
+    token, created = shares.create_or_revive(
+        sid, [r["id"] for r in picked], title, payload, book)
+    return jsonify({"ok": True, "token": token, "url": "/s/" + token, "created": created})
+
+
+def share_view(token):
+    """GET /s/<token> → 只读 HTML 页面。"""
+    sh = shares.get(token)
+    if not sh:
+        return Response(
+            "<!doctype html><meta charset=utf-8><meta name=robots content=noindex>"
+            "<body style='background:#0b0d10;color:#a8b0bd;font:15px/1.7 sans-serif;"
+            "text-align:center;padding:80px 20px'>这份分享不存在，或已被作者撤销。</body>",
+            status=404, mimetype="text/html")
+    return Response(share_page.render_page(sh), mimetype="text/html")
+
+
+def share_delete(token):
+    """DELETE /api/share/<token> → 撤销（快照数据保留，只有权限位翻转）。"""
+    ok = shares.revoke(token)
+    return jsonify({"ok": True}) if ok else (jsonify({"error": "分享不存在或已撤销"}), 404)
+
+
+@app.route("/api/share", methods=["POST"])
+def _route_share_create():
+    return share_create()
+
+
+@app.route("/s/<token>")
+def _route_share_view(token):
+    return share_view(token)
+
+
+@app.route("/api/share/<token>", methods=["DELETE"])
+def _route_share_delete(token):
+    return share_delete(token)
+
+
 @app.route("/api/chapter/<book_id>/<path:rel>")
 def api_source(book_id: str, rel: str):
     """按需返回某本书里某个源文件的 markdown（前端 marked 渲染）。
@@ -875,6 +967,12 @@ INDEX_HTML = r"""<!doctype html>
   .app { display:grid; grid-template-columns:var(--sidebar-w) var(--toc-w) 1fr; height:100vh; }
   .app:not(.with-toc) { grid-template-columns:var(--sidebar-w) 0 1fr; }
   .app:not(.with-toc) .toc { display:none; }
+  /* 桌面端收起目录列（顶栏"目录"按钮控制）。三个选择器都得写：
+     .app:not(.with-toc) 是 0,2,0，只写 .app(0,1,0) 压不住，列数收不回去。*/
+  .app.toc-collapsed,
+  .app.with-toc.toc-collapsed,
+  .app:not(.with-toc).toc-collapsed { grid-template-columns:var(--sidebar-w) 0 1fr; }
+  .app.toc-collapsed .toc { display:none; }
   .sidebar { grid-column:1; grid-row:1; }
   .toc { grid-column:2; grid-row:1; }
   .main { grid-column:3; grid-row:1; }
@@ -947,8 +1045,10 @@ INDEX_HTML = r"""<!doctype html>
   .sess-title:hover { border-color:var(--line); }
   .sess-title[contenteditable=true] { background:var(--surface-2); border-color:var(--accent-line);
                                       outline:none; color:var(--fg); }
-  .toc-toggle { display:none; background:transparent; border:1px solid var(--line); color:var(--fg-dim);
+  .toc-toggle { display:block; background:transparent; border:1px solid var(--line); color:var(--fg-dim);
                 border-radius:var(--radius-sm); padding:5px 9px; cursor:pointer; font-size:13px; }
+  /* 目录展开时按钮点亮，收起时保持灰底 —— 让"现在到底显不显示目录"一眼可辨 */
+  .toc-toggle.active { border-color:var(--accent-line); color:var(--fg); background:var(--surface); }
 
   /* ---------- 消息流 ---------- */
   .chat { flex:1; overflow-y:auto; padding:24px 20px 8px; }
@@ -978,6 +1078,60 @@ INDEX_HTML = r"""<!doctype html>
   .msg .body a.ref { text-decoration:none; padding:1px 4px; border-radius:4px; font-weight:500;
                      background:var(--accent-soft); color:var(--accent); cursor:pointer; font-size:12.5px; }
   .msg .body a.ref:hover { background:var(--accent-line); }
+  /* 回答工具条：复制等操作。默认淡，hover/触屏下才提起注意力 */
+  .msg .acts { display:flex; align-items:center; gap:2px; margin-top:9px; }
+  .msg .acts .act { width:29px; height:29px; display:grid; place-items:center; padding:0;
+    border:0; border-radius:7px; background:transparent; color:var(--fg-faint);
+    cursor:pointer; transition:background .15s, color .15s; }
+  .msg .acts .act svg { width:15px; height:15px; display:block; }
+  .msg .acts .act:hover { background:var(--surface-2); color:var(--fg); }
+  .msg .acts .act:active { transform:scale(.94); }
+  .msg .acts .act.ok { color:var(--accent); }
+  .msg .acts .act.fail { color:#e08585; }
+  @media (hover:none) { .msg .acts .act { color:var(--fg-dim); } }
+
+  /* ---------- 分享：选择模式 ---------- */
+  .pick-dot { display:none; width:20px; height:20px; flex-shrink:0; align-self:flex-start;
+    margin-top:3px; border-radius:50%; border:1.5px solid var(--line); background:var(--surface);
+    place-items:center; transition:.15s; }
+  .pick-dot::after { content:'✓'; font-size:12px; font-weight:700; color:#1a1206; opacity:0; }
+  body.picking .msg.pickable .pick-dot { display:grid; }
+  body.picking .msg.pickable { cursor:pointer; -webkit-tap-highlight-color:transparent;
+    -webkit-user-select:none; user-select:none; }
+  body.picking .msg.assistant.picked .pick-dot,
+  body.picking .msg.user.picked .pick-dot { background:var(--accent); border-color:var(--accent); }
+  body.picking .msg.assistant.picked .pick-dot::after,
+  body.picking .msg.user.picked .pick-dot::after { opacity:1; }
+  body.picking .msg.assistant.picked .body,
+  body.picking .msg.user.picked .body { background:var(--accent-soft); border-radius:10px;
+    box-shadow:0 0 0 1px var(--accent-line); }
+  body.picking .msg .acts { display:none; }
+
+  .share-bar { position:fixed; left:50%; transform:translateX(-50%); bottom:20px; z-index:60;
+    display:none; align-items:center; gap:10px; background:var(--elevated);
+    border:1px solid var(--line); border-radius:12px; padding:9px 12px;
+    box-shadow:0 10px 30px rgba(0,0,0,.5); }
+  body.picking .share-bar { display:flex; }
+  .share-bar .cnt { font-size:13px; color:var(--fg-dim); white-space:nowrap; }
+  .share-bar button { border:0; border-radius:8px; padding:7px 13px; font-size:13px;
+    cursor:pointer; white-space:nowrap; }
+  .share-bar .go { background:var(--accent); color:#1a1206; font-weight:600; }
+  .share-bar .go:disabled { opacity:.4; cursor:default; }
+  .share-bar .cancel { background:var(--surface-2); color:var(--fg-dim); }
+  @media (max-width:520px) { .share-bar { left:12px; right:12px; transform:none; justify-content:space-between; } }
+
+  /* 分享结果弹层 */
+  .share-modal { position:fixed; inset:0; z-index:70; background:rgba(0,0,0,.55);
+    display:grid; place-items:center; padding:20px; }
+  .sm-card { background:var(--elevated); border:1px solid var(--line); border-radius:14px;
+    padding:18px; width:min(460px,100%); box-shadow:0 20px 50px rgba(0,0,0,.6); }
+  .sm-card .sm-t { font-size:14.5px; font-weight:600; margin-bottom:11px; }
+  .sm-url { width:100%; background:var(--surface); border:1px solid var(--line); color:var(--fg-dim);
+    border-radius:8px; padding:9px 11px; font-size:12.5px; font-family:ui-monospace,monospace; }
+  .sm-ops { display:flex; gap:8px; justify-content:flex-end; margin-top:13px; }
+  .sm-ops button { border:0; border-radius:8px; padding:8px 15px; font-size:13px; cursor:pointer; }
+  .sm-ops .sm-copy { background:var(--accent); color:#1a1206; font-weight:600; }
+  .sm-ops .sm-close { background:var(--surface-2); color:var(--fg-dim); }
 
   /* ---------- 引用区 ---------- */
   .hits { margin-top:14px; border-top:1px solid var(--line-soft); padding-top:10px; }
@@ -1151,7 +1305,7 @@ INDEX_HTML = r"""<!doctype html>
         <select id="bookSel" onchange="onBookChange(this.value)"></select>
       </div>
       <span class="book-meta" id="bookMeta"></span>
-      <button class="toc-toggle" onclick="toggleToc()">目录</button>
+      <button class="toc-toggle" id="tocBtn" onclick="toggleToc()">目录</button>
       <span class="spacer"></span>
       <span class="sess-title" id="sessTitle" title="点击重命名">新对话</span>
     </div>
@@ -1201,7 +1355,9 @@ function escape(s) {
 // ===== 全局状态 =====
 let SID = localStorage.getItem('ragbook_sid') || null;
 let BOOKS = [];
-let BOOK = localStorage.getItem('ragbook_book') || null;
+// 当前书：URL 的 ?book= 优先（分享/收藏能直接定位），其次 localStorage，最后取第一本
+const URL_BOOK = new URLSearchParams(location.search).get('book');
+let BOOK = URL_BOOK || localStorage.getItem('ragbook_book') || null;
 let OUTLINE = {kind:'topic', items:[]};
 const $list = document.getElementById('sessList');
 const $msgs = document.getElementById('msgs');
@@ -1241,6 +1397,15 @@ async function loadBooks() {
   applyBook();
 }
 
+// 让地址栏始终反映当前书：/t/ragbook/?book=<id>
+// 用 replaceState 而不是 pushState —— 切书会顺带清空当前会话，进历史栈后"后退"会回到
+// 一个书切了、对话却没了的半吊子状态，不如让 URL 只做定位不参与导航。
+function syncUrl() {
+  if (!BOOK) return;
+  const want = BASE + '?book=' + encodeURIComponent(BOOK);
+  if (location.pathname + location.search !== want) history.replaceState(null, '', want);
+}
+
 function applyBook() {
   const b = currentBook();
   if (!b) return;
@@ -1248,6 +1413,7 @@ function applyBook() {
   $bookMeta.textContent = [b.author, b.chunk_count ? (b.chunk_count + ' 块') : '未建索引'].filter(Boolean).join(' · ');
   document.getElementById('vecInfo').textContent = '';
   localStorage.setItem('ragbook_book', BOOK);
+  syncUrl();
   renderOutline();
   renderEmpty();
   // 占位文案也不按书硬编章号/术语：chapter 类统一给通用示例，避免黄仁勋那本提示「第8章·弱隔离级别」
@@ -1550,10 +1716,24 @@ function appendMsg(role, text, hits, meta) {
   const bodyHtml = role === 'assistant' ? linkifyRefs(md(text || '')) : escape(text || '');
   const hitsHtml = hits && hits.length ? renderHits(hits) : '';
   const metaHtml = meta ? `<div class="meta">${meta}</div>` : '';
+  // 回答正文单独包一层 .ans：复制只拷这一层，不把引用块和耗时元信息一起带走
   div.innerHTML = `<div class="avatar">${role==='user'?'我':'书'}</div>
-                   <div class="body">${bodyHtml}${hitsHtml}${metaHtml}</div>`;
-  const body = div.querySelector('.body');
-  body.addEventListener('click', e => {
+                   <div class="body"><div class="ans">${bodyHtml}</div>${buildActions(role, text)}${hitsHtml}${metaHtml}</div>`;
+  div.dataset.raw = String(text || '');   // 分享选轮次时用它和库里的消息对齐
+  // 监听挂在整条消息（div）上，不是 .body：
+  // 勾选圈是 .body 的兄弟节点，挂在 .body 上点圈完全不触发 —— 手机上用户就是去点圈的。
+  div.addEventListener('click', e => {
+    if (document.body.classList.contains('picking')) {
+      if (div.classList.contains('pickable')) { e.preventDefault(); togglePick(div); }
+      return;
+    }
+    const act = e.target.closest('.act');
+    if (act) {
+      e.preventDefault();
+      if (act.dataset.act === 'share') enterPickMode();
+      else doCopyBtn(act, (div.querySelector('.ans') || {}).innerText || text || '');
+      return;
+    }
     const a = e.target.closest('a.ref');
     if (a) { e.preventDefault(); jumpToRef(a.dataset.ref, div); return; }
     const src = e.target.closest('.src-btn');
@@ -1562,6 +1742,218 @@ function appendMsg(role, text, hits, meta) {
   $msgs.appendChild(div);
   $msgs.scrollTop = $msgs.scrollHeight;
   return div;
+}
+
+// ===== 回答工具条（复制）=====
+const ICON_COPY = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="11.5" height="11.5" rx="2.6"/><path d="M5.6 15H5a1.5 1.5 0 0 1-1.5-1.5V5A1.5 1.5 0 0 1 5 3.5h8.5A1.5 1.5 0 0 1 15 5v.5"/></svg>';
+const ICON_OK = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.6l4.6 4.5L19 7.4"/></svg>';
+const ICON_FAIL = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M7 7l10 10M17 7L7 17"/></svg>';
+const ICON_SHARE = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="17.6" cy="5.6" r="2.5"/><circle cx="6.4" cy="12" r="2.5"/><circle cx="17.6" cy="18.4" r="2.5"/><path d="M8.7 10.8l6.6-3.9M8.7 13.2l6.6 3.9"/></svg>';
+
+// 占位/报错类消息不是"回答"，不该出现复制按钮
+function isTransient(t) { return /^(正在检索|⚠️|⏳)/.test((t || '').trim()); }
+
+function buildActions(role, text) {
+  if (role !== 'assistant' || isTransient(text)) return '';
+  return `<div class="acts"><button class="act" type="button" data-act="copy" title="复制" aria-label="复制">${ICON_COPY}</button><button class="act" type="button" data-act="share" title="分享" aria-label="分享">${ICON_SHARE}</button></div>`;
+}
+
+// 公网走的是 http:// —— 非安全上下文里 navigator.clipboard 是 undefined（手机浏览器尤其如此），
+// 所以必须有 execCommand 兜底，否则按钮点了没反应。
+function copyText(text) {
+  if (navigator.clipboard && window.isSecureContext) {
+    return navigator.clipboard.writeText(text).then(() => true).catch(() => legacyCopy(text));
+  }
+  return Promise.resolve(legacyCopy(text));
+}
+
+function legacyCopy(text) {
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.cssText = 'position:fixed;top:0;left:0;width:1px;height:1px;opacity:0;';
+    document.body.appendChild(ta);
+    ta.select();
+    ta.setSelectionRange(0, ta.value.length);   // iOS 必须显式 setSelectionRange
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return ok;
+  } catch (e) { return false; }
+}
+
+function doCopyBtn(btn, text) {
+  copyText(text).then(ok => {
+    clearTimeout(btn._reset);
+    btn.classList.toggle('ok', ok);
+    btn.classList.toggle('fail', !ok);
+    btn.innerHTML = ok ? ICON_OK : ICON_FAIL;
+    btn.title = ok ? '已复制' : '复制失败';
+    btn._reset = setTimeout(() => {
+      btn.classList.remove('ok', 'fail');
+      btn.innerHTML = ICON_COPY;
+      btn.title = '复制';
+    }, 1400);
+  });
+}
+
+// ===== 分享：手选几轮对话 =====
+let picking = false;
+
+// 把 DOM 里的消息和库里的消息按「角色 + 内容」对齐，拿到 message id。
+// 为什么不在渲染时就带 id：/api/ask 的返回体里没有消息 id，
+// 刚生成那条在库里有 id 但前端不知道；进选择模式时拉一次会话即可。
+function alignMessageIds(msgs) {
+  const nodes = Array.from(document.querySelectorAll('#msgs .msg'));
+  const used = new Set();
+  nodes.forEach(n => {
+    const role = n.classList.contains('user') ? 'user' : 'assistant';
+    const raw = n.dataset.raw || '';
+    const hit = msgs.find(m => !used.has(m.id) && m.role === role && String(m.content || '') === raw);
+    if (hit) { used.add(hit.id); n.dataset.mid = String(hit.id); }
+  });
+}
+
+function ensureShareBar() {
+  let bar = document.getElementById('shareBar');
+  if (bar) return bar;
+  bar = document.createElement('div');
+  bar.id = 'shareBar';
+  bar.className = 'share-bar';
+  bar.innerHTML = `<span class="cnt" id="shareCnt">已选 0 轮</span>
+    <span style="display:flex;gap:8px">
+      <button class="cancel" type="button" id="shareCancel">取消</button>
+      <button class="go" type="button" id="shareGo" disabled>分享</button>
+    </span>`;
+  document.body.appendChild(bar);
+  bar.querySelector('#shareCancel').onclick = exitPickMode;
+  bar.querySelector('#shareGo').onclick = submitShare;
+  return bar;
+}
+
+// 一轮 = 提问 + 回答。点提问或点回答都算选这一轮，统一归到 assistant 节点上。
+function turnOf(el) {
+  if (el.classList.contains('assistant')) return el;
+  const nx = el.nextElementSibling;
+  return (nx && nx.classList.contains('assistant')) ? nx : null;
+}
+function pairOf(turn) {
+  const pv = turn.previousElementSibling;
+  return (pv && pv.classList.contains('user')) ? pv : null;
+}
+
+function addPickDot(el) {
+  if (el.querySelector('.pick-dot')) return;
+  const dot = document.createElement('div');
+  dot.className = 'pick-dot';
+  el.insertBefore(dot, el.firstChild);
+}
+
+async function enterPickMode() {
+  if (!SID) { alert('先开始一段对话再分享'); return; }
+  try {
+    const r = await fetch(BASE + 'api/session/' + encodeURIComponent(SID));
+    const d = await r.json();
+    alignMessageIds(d.messages || []);
+  } catch (e) { alert('读取会话失败：' + e.message); return; }
+
+  let n = 0;
+  document.querySelectorAll('#msgs .msg.assistant').forEach(el => {
+    if (!el.dataset.mid) return;             // 占位/报错消息不在库里，不能选
+    el.classList.add('pickable');
+    addPickDot(el);
+    const q = pairOf(el);
+    if (q) { q.classList.add('pickable'); addPickDot(q); }
+    n++;
+  });
+  if (!n) { alert('这段会话里还没有可分享的回答'); return; }
+  ensureShareBar();
+  picking = true;
+  document.body.classList.add('picking');
+  updateShareCnt();
+}
+
+function exitPickMode() {
+  picking = false;
+  document.body.classList.remove('picking');
+  document.querySelectorAll('#msgs .msg').forEach(el => {
+    el.classList.remove('pickable', 'picked');
+    const d = el.querySelector('.pick-dot');
+    if (d) d.remove();
+  });
+}
+
+// 点提问或点回答都作用在同一个 turn 上；提问和回答一起高亮
+function togglePick(el) {
+  const turn = turnOf(el);
+  if (!turn) return;
+  const on = !turn.classList.contains('picked');
+  turn.classList.toggle('picked', on);
+  const q = pairOf(turn);
+  if (q) q.classList.toggle('picked', on);
+  updateShareCnt();
+}
+
+function pickedIds() {
+  const ids = [];
+  document.querySelectorAll('#msgs .msg.assistant.picked').forEach(el => {
+    const q = pairOf(el);
+    if (q && q.dataset.mid) ids.push(+q.dataset.mid);
+    if (el.dataset.mid) ids.push(+el.dataset.mid);
+  });
+  return ids;
+}
+
+function updateShareCnt() {
+  const n = document.querySelectorAll('#msgs .msg.assistant.picked').length;
+  const cnt = document.getElementById('shareCnt');
+  const go = document.getElementById('shareGo');
+  if (cnt) cnt.textContent = '已选 ' + n + ' 轮';
+  if (go) go.disabled = (n === 0);
+}
+
+async function submitShare() {
+  const ids = pickedIds();
+  if (!ids.length) return;
+  const go = document.getElementById('shareGo');
+  if (go) { go.disabled = true; go.textContent = '生成中…'; }
+  try {
+    const r = await fetch(BASE + 'api/share', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ session_id: SID, message_ids: ids })
+    });
+    const d = await r.json();
+    if (d.error) { alert('分享失败：' + d.error); return; }
+    exitPickMode();
+    showShareResult(location.origin + BASE + 's/' + d.token, d.created);
+  } catch (e) {
+    alert('分享失败：' + e.message);
+  } finally {
+    if (go) { go.disabled = false; go.textContent = '分享'; }
+  }
+}
+
+function showShareResult(url, created) {
+  const el = document.createElement('div');
+  el.className = 'share-modal';
+  el.innerHTML = `<div class="sm-card">
+      <div class="sm-t">${created ? '分享链接已生成' : '这个选择之前分享过，还是同一个链接'}</div>
+      <input class="sm-url" readonly value="${escape(url)}">
+      <div class="sm-ops">
+        <button class="sm-copy" type="button">复制链接</button>
+        <button class="sm-close" type="button">关闭</button>
+      </div>
+    </div>`;
+  el.querySelector('.sm-close').onclick = () => el.remove();
+  el.onclick = e => { if (e.target === el) el.remove(); };
+  el.querySelector('.sm-copy').onclick = () => copyText(url).then(ok => {
+    const b = el.querySelector('.sm-copy');
+    b.textContent = ok ? '已复制' : '复制失败';
+    setTimeout(() => { b.textContent = '复制链接'; }, 1400);
+  });
+  document.body.appendChild(el);
+  const inp = el.querySelector('.sm-url');
+  inp.focus(); inp.select();
 }
 
 function jumpToRef(n, msgDiv) {
@@ -1654,21 +2046,49 @@ function removeEmpty() {
 }
 
 // ===== 移动端 =====
+const TOC_MQ = window.matchMedia('(max-width:1180px)');
+
+// 目录按钮点亮/熄灭：桌面看"列有没有收起"，移动端看"抽屉有没有开着"
+function syncTocBtn() {
+  const btn = document.getElementById('tocBtn');
+  if (!btn) return;
+  const on = TOC_MQ.matches
+    ? document.getElementById('toc').classList.contains('open')
+    : !document.getElementById('app').classList.contains('toc-collapsed');
+  btn.classList.toggle('active', on);
+}
+
 function toggleSidebar() {
   document.getElementById('sidebar').classList.toggle('open');
   document.getElementById('scrim').classList.toggle('open');
 }
 function toggleToc() {
-  document.getElementById('toc').classList.toggle('open');
-  document.getElementById('scrim').classList.toggle('open');
+  const app = document.getElementById('app');
+  if (TOC_MQ.matches) {
+    // 窄屏：目录是浮层抽屉（配遮罩）
+    document.getElementById('toc').classList.toggle('open');
+    document.getElementById('scrim').classList.toggle('open');
+  } else {
+    // 宽屏：整列进出网格，选择记到 localStorage
+    app.classList.toggle('toc-collapsed');
+    localStorage.setItem('ragbook_toc_collapsed', app.classList.contains('toc-collapsed') ? '1' : '0');
+  }
+  syncTocBtn();
 }
 function closeMobile() {
   document.getElementById('sidebar').classList.remove('open');
   document.getElementById('toc').classList.remove('open');
   document.getElementById('scrim').classList.remove('open');
+  syncTocBtn();
 }
 
 (async () => {
+  // 恢复上次的桌面目录折叠状态，并跟随断点变化刷新按钮点亮态
+  if (localStorage.getItem('ragbook_toc_collapsed') === '1') {
+    document.getElementById('app').classList.add('toc-collapsed');
+  }
+  TOC_MQ.addEventListener('change', syncTocBtn);
+  syncTocBtn();
   await loadBooks();
   await loadSessions();
   if (SID) {

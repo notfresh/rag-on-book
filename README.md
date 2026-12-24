@@ -93,8 +93,12 @@ rag-on-book/
 |------|------|--------|-----------|
 | `chapter_book` | 有明确章节的书 | 章 > 节 > 小节 | `第N章` / `第N章某节` |
 | `note_set` | 主题笔记集（无章节） | 分组 > 主题文件 > 小节 | 主题名 / 分组名 |
+| `ocr_book` | PaddleOCR-VL 版面 JSON（无源 Markdown） | 卷 > 章 > 小节 | `第N章` / `第N章某节` |
 
 `note_set` 的分组在 manifest 的 `meta.groups` 里配（glob 模式 → 分组名）。
+
+`ocr_book` 只吃版面 JSON、不吃 Markdown —— 段落和章节边界靠 `block_label` + `block_bbox` 判定，
+详见 **[docs/ocr-parser.md](docs/ocr-parser.md)**。
 
 ## Web 端架构
 

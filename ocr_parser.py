@@ -31,7 +31,9 @@ from collections import OrderedDict
 
 import books as books_mod
 
-# ---------- 版面常量（实测值，改这里就够） ----------
+# ---------- 版面常量（default profile 的实测值，改这里就够） ----------
+# 换书请跑 calibrate_ocr_book.py 重新测量，再按需新增 profile —— 不要改这里的默认值，
+# 默认值对应《黄仁勋：英伟达之芯》，改了会让那本书解析漂移。
 BODY_X_MAX = 150          # 正文块 x0 上限：x0<=BODY_X_MAX 视为正文
 CENTER_X_MIN = 190        # 居中块 x0 区间（标题 / 引文 / 版权行）
 CENTER_X_MAX = 215
@@ -44,8 +46,76 @@ PART_RE = re.compile(r'^第([一二三四五六七八九十])部分$')
 HTML_RE = re.compile(r'<[^>]+>')
 
 HEADING_LABELS = ("doc_title", "paragraph_title", "figure_title", "number", "header")
-# number 块（01~06）是**导读文章编号**，不是小节标题 —— 单独处理
+
 NUMBER_LABELS = ("number",)
+
+
+# ---------- 规则 profile：把「换书就变」的东西全集中在这张表 ----------
+#
+# 解析逻辑（段落合并、章节分组、定位链、切块调用）对任何书都一样，
+# 真正因书而异的只有这几样：版面阈值、章/卷的正则、标题标签白名单、脏标题过滤、附属区域词。
+# 所以做成配置而不是 if book_id == ... 分支。
+#
+# 每本 OCR 书在 books/<id>/book.json 里用 meta.ocr_layout.profile 选一个。
+# 新增一本书 = 跑 calibrate_ocr_book.py + 在这里加一条 profile，不改逻辑代码。
+
+_PROFILE_DEFAULT = {
+    "name": "default",
+    "body_x_max": BODY_X_MAX,
+    "center_x_min": CENTER_X_MIN,
+    "center_x_max": CENTER_X_MAX,
+    "continue_min_len": CONTINUE_MIN_LEN,
+    "chapter_title_max_len": CHAPTER_TITLE_MAX_LEN,
+    "terminal_re": TERMINAL_RE,
+    # 「第N章」独立成行；章名在下一行的短文本里（见 _resolve_chapter_titles）
+    "chapter_re": CHAPTER_RE,
+    "chapter_scan": "both",        # both = 正文行 + 标题块都扫；heading = 只扫标题块
+    "part_re": PART_RE,
+    "part_group": None,            # 取卷名的正则分组号；None = 用整行（default 的行就是"第一部分"）
+    "heading_labels": HEADING_LABELS,
+    "number_labels": NUMBER_LABELS,
+    "ignore_heading_re": None,     # 脏标题（水印、分隔符）过滤
+    "skip_labels": (),             # 整类丢弃的块标签
+    "afterword_words": ("后记",),
+    "afterword_label": "后记",      # 收尾区域在定位链/文件名里的叫法
+    "thanks_words": ("致谢",),
+    "guide_words": ("导读手册",),
+}
+
+# 《英伟达之道 黄仁勋和他的科技帝国》（280 页）
+# 与上一本的结构差异：
+#   章  = 纯数字 + 空格 + 章名，同行（"### 01 痛苦与磨难" / 少数被 OCR 标成 "# 06 就是要赢"）
+#   卷  = "## 第一部分 创业初期 —1993年"，带副标题
+#   小节 = 四级/五级标题
+#   书里有盗版水印块和 "※" 分隔符，会冒充小节标题
+_PROFILE_NVIDIA_WAY = {
+    **_PROFILE_DEFAULT,
+    "name": "nvidia-way",
+    "chapter_title_max_len": 60,
+    "continue_min_len": 15,
+    # 只有标题块才可能是章 —— 正文里的 "3 个方法" 这类不能当章
+    "chapter_scan": "heading",
+    "chapter_re": re.compile(r'^\s*#{0,6}\s*(\d{1,2})[\s　]+(?P<title>\S.*?)\s*$'),
+    "part_re": re.compile(r'^\s*#{0,6}\s*(第[一二三四五六七八九十]+部分)\s*(.*)$'),
+    "part_group": 1,               # "第一部分 创业初期 —1993年" → 只要"第一部分"
+    "ignore_heading_re": re.compile(r'^(※|书分享公号|绿悠书舍)'),
+    # 129 条参考文献 + 50 条脚注混进正文会污染段落并挤占检索块，单独丢弃（数量会在 parse 时打印）
+    "skip_labels": ("reference_content", "footnote"),
+    # 这本书的收尾区域叫「结语」，不叫「后记」
+    "afterword_words": ("后记", "结语"),
+    "afterword_label": "结语",
+}
+
+PROFILES = {p["name"]: p for p in (_PROFILE_DEFAULT, _PROFILE_NVIDIA_WAY)}
+
+
+def get_profile(book: dict) -> dict:
+    """从 manifest 取规则 profile。没配就用 default。"""
+    layout = (book.get("meta") or {}).get("ocr_layout") or {}
+    name = layout.get("profile") or "default"
+    if name not in PROFILES:
+        raise ValueError(f"未知的 ocr profile: {name}（可选: {sorted(PROFILES)}）")
+    return PROFILES[name]
 
 
 # ---------- 小工具 ----------
@@ -60,11 +130,12 @@ def _clean_title(s: str) -> str:
     return _clean_text(re.sub(r'^\s*#{1,6}\s*', '', s or ''))
 
 
-def _zone(x0: int) -> str:
+def _zone(x0: int, prof: dict | None = None) -> str:
     """版面角色：body（正文）/ center（居中：标题·引文·版权行）/ other（右侧·跨栏）。"""
-    if x0 <= BODY_X_MAX:
+    prof = prof or PROFILES["default"]
+    if x0 <= prof["body_x_max"]:
         return "body"
-    if CENTER_X_MIN <= x0 <= CENTER_X_MAX:
+    if prof["center_x_min"] <= x0 <= prof["center_x_max"]:
         return "center"
     return "other"
 
@@ -108,13 +179,46 @@ def load_pages(json_path: str) -> list[list[dict]]:
     return pages
 
 
-def _build_items(pages: list[list[dict]]) -> list[dict]:
-    """页/块 → 语义元素流：chapter_open / heading / part_marker / text / table。"""
+def _build_items(pages: list[list[dict]], prof: dict | None = None):
+    """页/块 → 语义元素流：chapter_open / heading / part_marker / text。
+
+    返回 (items, skipped)：skipped 是被 skip_labels 整类丢弃的块计数 ——
+    丢弃必须是**可见**的，不能在报告里悄悄消失。
+    """
+    prof = prof or PROFILES["default"]
+    heading_labels = tuple(prof["heading_labels"])
+    chapter_re = prof["chapter_re"]
+    part_re = prof["part_re"]
+    part_group = prof["part_group"]
+    ignore_re = prof["ignore_heading_re"]
+    skip_labels = tuple(prof["skip_labels"])
+    scan_text = prof["chapter_scan"] == "both"
+
     items = []
+    skipped = {}
+
+    def _part_title(line):
+        m = part_re.match(line)
+        if not m:
+            return None
+        return (m.group(part_group) if part_group else line).strip()
+
+    def _chapter_of(text):
+        """匹配章标记；返回 (num, title|None) 或 None。"""
+        m = chapter_re.match(text)
+        if not m:
+            return None
+        num = int(m.group(1))
+        title = (m.groupdict().get("title") or "").strip() or None
+        return num, title
+
     for pi, blocks in enumerate(pages):
         for b in blocks:
             label = b["label"]
             content = b["content"]
+            if label in skip_labels:
+                skipped[label] = skipped.get(label, 0) + 1
+                continue
             if not content:
                 continue
             if label == "table":
@@ -123,16 +227,27 @@ def _build_items(pages: list[list[dict]]) -> list[dict]:
                 for row in _table_rows(content):
                     items.append({"kind": "text", "page": pi, "content": row, "zone": "body"})
                 continue
-            if label in HEADING_LABELS:
+            if label in heading_labels:
+                flat = content.replace("\n", " ").strip()
+                ch = _chapter_of(flat) if prof["chapter_scan"] in ("both", "heading") else None
                 # 「第N章」的第二种形态：paragraph_title 块内容 = "##### 第12章"
-                # （第12、13、14、19、23 章是这种；其余章是 text 块整行 = "第N章"）
-                m = CHAPTER_RE.match(content.replace("\n", " ").strip())
-                if m:
-                    items.append({"kind": "chapter_open", "page": pi, "num": int(m.group(1))})
+                if ch:
+                    items.append({"kind": "chapter_open", "page": pi,
+                                  "num": ch[0], "title": ch[1]})
+                    continue
+                title = _clean_title(content)
+                # 卷标记也可能是标题块（"## 第一部分 创业初期 —1993年"）—— 两个分支都要查
+                pt = _part_title(flat) or _part_title(title)
+                if pt:
+                    items.append({"kind": "part_marker", "page": pi, "title": pt})
+                    continue
+                # 水印 / 分隔符之类的脏标题：整块丢掉，否则会冒充小节名
+                if ignore_re and ignore_re.match(title):
+                    skipped["_junk_heading"] = skipped.get("_junk_heading", 0) + 1
                     continue
                 items.append({
                     "kind": "heading", "page": pi, "label": label,
-                    "title": _clean_title(content), "raw": content,
+                    "title": title, "raw": content,
                 })
                 continue
             # text 块：按行拆（OCR 里 text 块基本一行一段；偶有多行）
@@ -141,40 +256,60 @@ def _build_items(pages: list[list[dict]]) -> list[dict]:
                 line = line.strip()
                 if not line:
                     continue
-                m = CHAPTER_RE.match(line)
-                if m:
-                    items.append({"kind": "chapter_open", "page": pi, "num": int(m.group(1))})
+                ch = _chapter_of(line) if scan_text else None
+                if ch:
+                    items.append({"kind": "chapter_open", "page": pi,
+                                  "num": ch[0], "title": ch[1]})
                     continue
-                if PART_RE.match(line):
-                    items.append({"kind": "part_marker", "page": pi, "title": line})
+                pt = _part_title(line)
+                if pt:
+                    items.append({"kind": "part_marker", "page": pi, "title": pt})
                     continue
-                items.append({"kind": "text", "page": pi, "content": line, "zone": _zone(x0),
-                              "raw": content})
-    return items
+                items.append({"kind": "text", "page": pi, "content": line,
+                              "zone": _zone(x0, prof), "raw": content})
+    return items, skipped
 
 
-def _resolve_chapter_titles(items: list[dict]) -> None:
-    """给每个 chapter_open 补标题（章号行之后的第一个短文本行）。
+def _resolve_chapter_titles(items: list[dict], prof: dict | None = None) -> None:
+    """给还没拿到标题的 chapter_open 补标题（章号行之后的第一个短文本行）。
 
-    实测 23 章全部命中这一形态：章标题是**正文列里的短行**（如
-    "“光速”之道：秘密开发CUDA，让游戏玩家为科学研发买单"），
-    不是 doc_title 块 —— doc_title 是小节级标题。
+    「第N章」独立成行的书（default profile）走这里：章标题是**正文列里的短行**，
+    不是 doc_title 块 —— doc_title 在那个书里是小节级标题。
+    profile 的正则若自带 title 分组（章号章名同行），这里不覆盖。
     """
+    prof = prof or PROFILES["default"]
+    max_len = prof["chapter_title_max_len"]
     for i, it in enumerate(items):
         if it["kind"] != "chapter_open":
             continue
+        if it.get("title"):
+            continue                      # 正则已经取到章名，不用猜
         title = None
         for nx in items[i + 1:]:
             if nx["page"] != it["page"]:
                 break
-            if nx["kind"] == "text" and len(nx["content"]) <= CHAPTER_TITLE_MAX_LEN:
+            if nx["kind"] == "text" and len(nx["content"]) <= max_len:
                 title = nx["content"]
                 nx["consumed"] = True      # 标题行不再当正文段
                 break
         it["title"] = title
 
 
-def _build_paragraphs(items: list[dict]) -> list[dict]:
+def _region_words_hit(title: str, prof: dict) -> str | None:
+    """标题是不是区域边界词？返回 'afterword' / 'thanks' / 'guide' / None。"""
+    for w in prof["afterword_words"]:
+        if title == w:
+            return "afterword"
+    for w in prof["thanks_words"]:
+        if title == w:
+            return "thanks"
+    for w in prof["guide_words"]:
+        if w in title:
+            return "guide"
+    return None
+
+
+def _build_paragraphs(items: list[dict], prof: dict | None = None) -> list[dict]:
     """元素流 → 段落列表（含跨页续接合并 + 章/小节归属）。
 
     跨页续接的判据（三个都要满足）：
@@ -192,6 +327,10 @@ def _build_paragraphs(items: list[dict]) -> list[dict]:
     （实测 p137 有 5 个小节标题），按页匹配会全部塌缩成最后一个。
     """
     paras = []
+    prof = prof or PROFILES["default"]
+    terminal_re = prof["terminal_re"]
+    continue_min = prof["continue_min_len"]
+    number_labels = tuple(prof["number_labels"])
     cur = None
     cur_chapter = None      # 当前章 (num, title)
     cur_section = ""        # 当前小节标题
@@ -223,11 +362,11 @@ def _build_paragraphs(items: list[dict]) -> list[dict]:
 
         if kind == "heading":
             label = it["label"]
-            if label in ("number", "figure_title", "header"):
+            if label in number_labels or label in ("figure_title", "header"):
                 continue        # 导读编号 / 图注 / 落款 —— 不是小节标题
             title = it["title"]
             # 区域边界标题：脱离章归属（后记 / 致谢 / 导读手册）
-            if title in ("后记", "致谢") or "导读手册" in title:
+            if _region_words_hit(title, prof):
                 flush()
                 cur_chapter = None
                 cur_section = ""
@@ -254,9 +393,9 @@ def _build_paragraphs(items: list[dict]) -> list[dict]:
         # 跨页续接判定：前段被切断 + 单行 + 够长 + 下一段是正文列
         if (cur and cur["zone"] != "right"
                 and it["page"] == cur["pages"][-1] + 1
-                and not TERMINAL_RE.search(cur["content"])
+                and not terminal_re.search(cur["content"])
                 and "\n" not in cur["raw"]
-                and len(cur["content"]) >= CONTINUE_MIN_LEN
+                and len(cur["content"]) >= continue_min
                 and it["zone"] == "body"):
             cur["content"] += line
             cur["pages"].append(it["page"])
@@ -271,22 +410,20 @@ def _build_paragraphs(items: list[dict]) -> list[dict]:
 
 # ---------- 区域划分：章 / 后记 / 致谢 / 导读 ----------
 
-def _detect_boundaries(items: list[dict]) -> dict:
+def _detect_boundaries(items: list[dict], prof: dict | None = None) -> dict:
     """找后记 / 致谢 / 导读手册 的起始页。
 
     判据是标题文字本身（版面标题块），不靠页码硬编码。
+    区域词来自 profile —— 换出版社叫法完全不同（尾声 / 附录 / 推荐序 / 译后记）。
     """
+    prof = prof or PROFILES["default"]
     out = {"afterword": None, "thanks": None, "guide": None}
     for it in items:
         if it["kind"] != "heading":
             continue
-        t = it["title"]
-        if out["afterword"] is None and t == "后记":
-            out["afterword"] = it["page"]
-        elif out["thanks"] is None and t == "致谢":
-            out["thanks"] = it["page"]
-        elif out["guide"] is None and "导读手册" in t:
-            out["guide"] = it["page"]
+        hit = _region_words_hit(it["title"], prof)
+        if hit and out[hit] is None:
+            out[hit] = it["page"]
     return out
 
 
@@ -304,7 +441,7 @@ def _part_of_page(items: list[dict]) -> dict:
 
 # ---------- 组装：段落 → (章节, 小节) → 块 ----------
 
-def _group_sections(paras, boundaries, guide_articles):
+def _group_sections(paras, boundaries, guide_articles, prof: dict | None = None):
     """把段落按 (区域, 章/文章, 小节) 分组，产出可切块的文本单元。
 
     key = (region, chapter_key, article_key, section_title)
@@ -316,6 +453,7 @@ def _group_sections(paras, boundaries, guide_articles):
     不按页码反查 —— 同一页可能有多个小节标题，按页匹配会塌缩成最后一个。
     """
     groups = OrderedDict()
+    prof = prof or PROFILES["default"]
     for p in paras:
         page = p["pages"][0]
         chap = p.get("chapter")
@@ -323,20 +461,21 @@ def _group_sections(paras, boundaries, guide_articles):
         if chap:
             key = ("chapter", chap[0], "", sec_title)
         else:
-            region = _region_of(page, boundaries)
+            region = _region_of(page, boundaries, prof)
             art = _guide_article_of(page, guide_articles)
             key = (region, "", art["num"] if art else "", sec_title)
         groups.setdefault(key, []).append(p)
     return groups
 
 
-def _region_of(page, boundaries):
+def _region_of(page, boundaries, prof: dict | None = None):
+    prof = prof or PROFILES["default"]
     if boundaries["guide"] is not None and page >= boundaries["guide"]:
         return "导读"
     if boundaries["thanks"] is not None and page >= boundaries["thanks"]:
         return "致谢"
     if boundaries["afterword"] is not None and page >= boundaries["afterword"]:
-        return "后记"
+        return prof["afterword_label"]     # 后记 / 结语 / 尾声 —— 由 profile 决定叫法
     return "前置"
 
 
@@ -351,7 +490,7 @@ def _guide_article_of(page, guide_articles):
     return art
 
 
-def _guide_articles(items, boundaries):
+def _guide_articles(items, boundaries, prof: dict | None = None):
     """导读文章：number 块（01~06）开一篇，标题取紧随其后的标题行。
 
     标题有两种形态（实测）：
@@ -360,9 +499,11 @@ def _guide_articles(items, boundaries):
     """
     if boundaries["guide"] is None:
         return []
+    prof = prof or PROFILES["default"]
+    number_labels = tuple(prof["number_labels"])
     arts = []
     for i, it in enumerate(items):
-        if it["kind"] != "heading" or it["label"] not in NUMBER_LABELS:
+        if it["kind"] != "heading" or it["label"] not in number_labels:
             continue
         title = ""
         for nx in items[i + 1:]:
@@ -429,16 +570,22 @@ def parse_ocr_book(book: dict, chunker) -> tuple[list[dict], list[str], dict]:
         raise books_mod.BookError(f"书 {book_id} 的 OCR JSON 不存在: {json_path}")
 
     pages = load_pages(json_path)
-    items = _build_items(pages)
-    _resolve_chapter_titles(items)
-    boundaries = _detect_boundaries(items)
-    guide_articles = _guide_articles(items, boundaries)   # 必须先于段落构建（要标记 consumed）
-    paras = _build_paragraphs(items)
+    prof = get_profile(book)
+    items, skipped = _build_items(pages, prof)
+    _resolve_chapter_titles(items, prof)
+    boundaries = _detect_boundaries(items, prof)
+    guide_articles = _guide_articles(items, boundaries, prof)   # 必须先于段落构建（要标记 consumed）
+    paras = _build_paragraphs(items, prof)
+
+    # 被整类丢弃的块要明说，不能悄悄少东西
+    if skipped:
+        print(f"  [{book_id}] profile={prof['name']} 丢弃块: "
+              + ", ".join(f"{k}={v}" for k, v in sorted(skipped.items())))
 
     chapters = [it for it in items if it["kind"] == "chapter_open"]
     part_of = _part_of_page(items)
 
-    groups = _group_sections(paras, boundaries, guide_articles)
+    groups = _group_sections(paras, boundaries, guide_articles, prof)
 
     chunks = []
     outline = {"kind": "chapter", "items": [], "extras": []}
@@ -546,10 +693,10 @@ def parse_ocr_book(book: dict, chunker) -> tuple[list[dict], list[str], dict]:
             "sections": chap_sections.get(num, []),
             "kind": "chapter",
         })
-    for region in ("前置", "后记", "致谢"):
-        if (region, "") not in docs:
+    for (region, _key) in list(docs):
+        if region in ("chapter", "导读"):
             continue
-        doc = docs[(region, "")]
+        doc = docs[(region, _key)]
         outline["items"].append({
             "key": region,
             "title": region,

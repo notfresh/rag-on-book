@@ -1,0 +1,20 @@
+{
+  "id": "yingweida-zhidao",
+  "title": "英伟达之道：黄仁勋和他的科技帝国",
+  "subtitle": "The Nvidia Way · Jensen Huang and the Making of a Tech Giant",
+  "author": "[美] 金泰（Tae Kim） 著 / 董世敏 周康林 译",
+  "kind": "ocr_book",
+  "ocr_json": "source/ocr-layout.json",
+  "meta": {
+    "kind": "chapter",
+    "ocr_layout": {
+      "profile": "nvidia-way"
+    },
+    "suggestions": [
+      "黄仁勋的工程师思维是怎么形成的？",
+      "英伟达为什么坚持投入 CUDA？",
+      "第12章讲了什么？",
+      "英伟达为什么能持续领先？"
+    ]
+  }
+}

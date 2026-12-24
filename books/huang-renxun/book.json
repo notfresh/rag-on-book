@@ -6,6 +6,12 @@
   "kind": "ocr_book",
   "ocr_json": "source/ocr-layout.json",
   "meta": {
-    "kind": "chapter"
+    "kind": "chapter",
+    "suggestions": [
+      "黄仁勋为什么坚持投入 CUDA？",
+      "英伟达在破产边缘是怎么活下来的？",
+      "第12章讲了什么？",
+      "黄仁勋的管理哲学是什么？"
+    ]
   }
 }
