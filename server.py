@@ -83,13 +83,14 @@ def _llm() -> LLMClient:
 def _system_prompt(book_id: str) -> str:
     try:
         m = books_mod.get_book(book_id)
-        display, author = web_mod.ask_mod.book_context(book_id)
+        title = m.get("title") or book_id
+        author = m.get("author") or ""
     except Exception:
-        display, author = book_id, ""
-    who = f"{display}（{author}）" if author else display
+        title, author = book_id, ""
+    who = f"《{title}》（{author}）" if author else f"《{title}》"
     return f"""你是「{who}」的读书搭子，帮助用户读这本书、回答关于书内容的问题。
 
-当前数据源是《{display}》。可用工具：
+当前数据源是《{title}》。可用工具：
 - search_book：语义检索（概念、解释、跨章节找内容）
 - lookup_section：按章节号/章节名/主题名精确召回（用户明确问某章/某主题时优先用）
 - read_source：读某条引用的完整原文（需要更多上下文时用）

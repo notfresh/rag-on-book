@@ -30,9 +30,11 @@ from index import ENCODE_THREADS
 app = Flask(__name__)
 
 # ---------- SQLite 持久化 ----------
+# DB_PATH 可被环境变量覆盖 —— gitchat 项目复用本模块的会话层时，
+# 用自己的库（RAGBOOK_DB_PATH），不跟 rag-on-book 抢同一个 sqlite 文件。
 DB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
 os.makedirs(DB_DIR, exist_ok=True)
-DB_PATH = os.path.join(DB_DIR, "sessions.db")
+DB_PATH = os.environ.get("RAGBOOK_DB_PATH") or os.path.join(DB_DIR, "sessions.db")
 
 
 def _db():
