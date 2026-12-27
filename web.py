@@ -451,7 +451,7 @@ def api_session(sid):
 
 
 # ---------- 分享快照（只读副本，独立于原会话） ----------
-# 三个 handler 都写成**普通函数**，由 web.py 和 ragbook-agent/server.py 各自
+# 三个 handler 都写成**普通函数**，由 web.py 和本仓的 server.py 各自
 # 用 @route 挂载。逻辑只此一份，server.py 不复制函数体
 # （这是修 rename/source 路由漂移时定下的做法）。
 
