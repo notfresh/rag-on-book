@@ -1,17 +1,12 @@
 #!/usr/bin/env python3
 """
-RAG on Book Web 端 — Flask 后端（V3：多书 + 新界面）
-监听 127.0.0.1:82，由任务101 反代 /t/ragbook/ 过来。
+web.py — rag-on-book 的前端 + 会话层 + 检索原语（被 server.py 当库用）
 
-复用 ask.py 的核心：search() / build_prompt() / ask_llm()
-进程级缓存：bge 模型只加载一次。
+本文件不再是独立后端入口。线上服务是 server.py（读书 Agent，端口 83），
+它 import 本模块拿到：会话 CRUD、书清单、目录树、章节精确召回、原文读取、
+分享快照，以及整份前端页面 INDEX_HTML。
 
-V2：SQLite 持久化会话 + 会话管理 + 意图分类 + 元信息过滤
-V3（2026-11-18）：多书支持
-  - 书清单来自 books.py（manifest 是单一来源），不再硬编码 DDIA
-  - 元信息提问策略按书走：chapter_book 走"第N章"，note_set 走"主题名"
-  - 章节表从 outline.json 自动读，不再手写 CHAPTER_SECTIONS 字典
-  - 前端重写：书选择器 + 目录侧栏 + 右侧原文抽屉 + 新配色
+进程级缓存：bge 模型只加载一次（ensure_loaded / get_book_client）。
 """
 
 import json
@@ -22,12 +17,11 @@ import time
 import uuid
 from threading import Lock
 
-# 让 ask.py 能被 import
+# 让同仓模块（books / shares / index）能被 import
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from flask import Flask, request, jsonify, render_template_string, Response
 
-import ask
 import books as books_mod
 import shares
 import share_page
@@ -210,114 +204,6 @@ def get_book_client(book_id: str):
         return client
 
 
-# ---------- 意图分类（V2 多轮对话管理） ----------
-# 路径：规则初筛 -> LLM 兜底分类 -> 路由（chitchat / followup / question）
-
-# 规则初筛：纯问候词 / 寒暄（不区分大小写、不去标点）
-_CHITCHAT_PATTERNS = [
-    "你好", "您好", "你好啊", "你好呀", "hi", "HI", "Hi",
-    "hello", "Hello", "HELLO", "嗨", "哈喽", "哈啰",
-    "在吗", "在么", "在?", "在？",
-    "你是谁", "你叫什么", "你叫啥",
-    "你是AI吗", "你是机器人吗", "你是人吗",
-    "thanks", "thank you", "thx", "谢了", "谢谢", "感谢",
-    "ok", "OK", "好", "好的", "嗯", "嗯嗯",
-    "早上好", "中午好", "下午好", "晚上好", "晚安",
-]
-
-
-def rule_classify(query: str) -> str | None:
-    """规则初筛。返回 'chitchat' 或 None（None 表示交给 LLM 兜底）。"""
-    q = query.strip().strip("？?！!。，, ").lower()
-    if not q:
-        return "chitchat"  # 空 query 走闲聊（前端几乎不会发空，但兜底）
-    if len(q) <= 12 and any(p.lower() == q or p.lower() in q for p in _CHITCHAT_PATTERNS):
-        return "chitchat"
-    return None
-
-
-def llm_classify(query: str, history_tail: list[dict] | None = None) -> str:
-    """LLM 兜底分类。三选一：chitchat / followup / question。
-
-    history_tail: 最近 1-2 轮问答，用于判定 followup（用代词/省略可能指上文）。
-    返回值必在三选一中（任何异常都回退到 'question'，保证主流程不挂）。
-    """
-    history_ctx = ""
-    if history_tail:
-        history_ctx = "\n\n最近对话:\n" + "\n\n".join(
-            f"[{m['role']}] {m['content'][:200]}" for m in history_tail
-        ) + "\n\n如果用户最新消息明显在追问上文（用代词/省略/接续），判 followup。"
-    prompt = f"""你是意图路由器。根据用户最新消息判断意图：
-
-chitchat: 闲聊/打招呼/问你是谁/与书无关的对话
-followup: 追问（用了代词、省略、明显在接续上文），需要历史才能理解
-question: 新提问（独立问题，可不依赖上下文回答）
-
-只回一个词：chitchat / followup / question{history_ctx}
-
-用户消息：{query}"""
-    try:
-        # 用 ask_llm 但关掉 search 调用，直接走 LLM：借用 build_prompt 模式 + 单轮
-        body = {
-            "model": ask.MODEL,
-            "messages": [{"role": "user", "content": prompt}],
-            "temperature": 0.0,
-            "max_tokens": 8,
-            "reasoning_split": True,
-            "thinking": {"type": "disabled"},
-        }
-        data = ask.post_llm(body, timeout=20)
-        ans = (ask._message_content(data) or "").strip().lower()
-        for label in ("chitchat", "followup", "question"):
-            if label in ans:
-                return label
-        return "question"
-    except Exception:
-        return "question"
-
-
-def classify(query: str, history_tail: list[dict] | None = None) -> tuple[str, str]:
-    """主入口。返回 (intent, source) —— source 是 'rule' 或 'llm'，便于调试。"""
-    by_rule = rule_classify(query)
-    if by_rule:
-        return by_rule, "rule"
-    return llm_classify(query, history_tail), "llm"
-
-
-# ---------- 闲聊路径 ----------
-def chitchat_reply(query: str, history_tail: list[dict] | None = None, book_id: str | None = None) -> str:
-    """闲聊直接对话，不检索。"""
-    display, author = ask.book_context(book_id)
-    who = f"{display}（{author}）" if author else display
-    msgs = [{
-        "role": "system",
-        "content": f"""你是{who}的读书搭子。用户当前没有具体问题，只是闲聊或打招呼。
-请用轻松友好的口吻简短回应（不超过 80 字），不主动背诵书的目录、不重复介绍自己。
-可以适度幽默，但不要油嘴滑舌。""",
-    }]
-    if history_tail:
-        # 闲聊也带历史（聊天气氛连贯）
-        for m in history_tail[-6:]:
-            msgs.append({"role": m["role"], "content": m["content"][:300]})
-    msgs.append({"role": "user", "content": query})
-    try:
-        body = {
-            "model": ask.MODEL,
-            "messages": msgs,
-            "temperature": 0.7,
-            "max_tokens": 200,
-            "reasoning_split": True,
-            "thinking": {"type": "disabled"},
-        }
-        data = ask.post_llm(body, timeout=30)
-        content = ask._message_content(data)
-        if content is None:
-            return "（闲聊回应失败：LLM 未返回正文 content）"
-        return ask.strip_think(content.strip())
-    except Exception as e:
-        return f"（闲聊回应失败：{e}）"
-
-
 # ---------- Layer 1：元信息过滤（精确召回，不调 embedding） ----------
 # 两种策略，由书的 manifest 决定：
 #   chapter_book → "第N章" / "第N章某节"
@@ -445,38 +331,6 @@ def meta_search(client, filter_expr: str, meta_info: dict) -> list[dict]:
     return res
 
 
-# ---------- 提问/追问路径：历史拼进 prompt ----------
-def build_prompt_with_history(query: str, hits: list, history_tail: list[dict],
-                              book_id: str | None = None) -> str:
-    """在 ask.build_prompt 基础上，把最近 2 轮问答拼进 prompt，让 LLM 理解代词/省略。"""
-    display, author = ask.book_context(book_id)
-    who = f"{display}（{author}）" if author else display
-    parts = []
-    for i, h in enumerate(hits, 1):
-        loc = h["heading_path"]
-        parts.append(f"[{i}] 出处: {loc}\n{h['content']}")
-    context = "\n\n".join(parts)
-
-    history_ctx = ""
-    if history_tail:
-        history_ctx = "\n---- 最近对话（用于理解代词/省略） ----\n"
-        history_ctx += "\n".join(
-            f"[{m['role']}] {m['content'][:300]}" for m in history_tail[-4:]  # 最近 2 轮 = 4 条
-        ) + "\n"
-
-    return f"""你是一位精通{who}的读书助手。
-请严格根据下面给出的书中片段回答问题。规则:
-1. 只依据片段内容回答; 片段没有的信息, 明确说"书中片段未涉及"。
-2. 每个关键论断后标注引用编号 [N]（对应片段编号）。
-3. 回答用中文, 简洁、结构清晰, 不超过 500 字。
-4. 如果用户当前问题依赖上文（用了代词、省略），结合"最近对话"理解意图。{history_ctx}
----- 书中片段 ----
-{context}
-
----- 当前问题 ----
-{query}"""
-
-
 # ---------- 路由 ----------
 def _parse_json_body() -> dict:
     """宽容的 JSON body 解析，替代 request.get_json(silent=True)。
@@ -543,167 +397,6 @@ def api_outline(book_id):
     return jsonify({"book_id": book_id, "outline": get_outline(book_id)})
 
 
-@app.route("/api/ask", methods=["POST"])
-def api_ask():
-    # 宽容 JSON 解析：textarea 内容里裸换行符（\x0a）会被默认 strict parser 拒绝，
-    # 触发 "query 不能为空"。strict=False 接受裸控制字符。
-    data = _parse_json_body()
-    query = (data.get("query") or "").strip()
-    sid_in = data.get("session_id")
-    top_k = int(data.get("top_k") or 5)
-    book_id = data.get("book") or None
-    no_llm = bool(data.get("no_llm"))
-
-    if not query:
-        return jsonify({"error": "query 不能为空"}), 400
-
-    book = _resolve_book(book_id)
-    if book is None:
-        return jsonify({"error": "没有可用的书（先跑 parse.py + index.py）"}), 503
-    book_id = book["id"]
-
-    sid = get_or_create_session(sid_in, book=book_id)
-
-    # 拉最近 4 条历史（用于意图分类 + prompt 拼历史）
-    history_tail = get_messages(sid)[-4:] if sid else []
-
-    # 0. 元信息提问（"第N章"/主题名）→ 优先精确召回，跳过 bge + 闲聊分类
-    meta_filter, meta_info = detect_meta_query(query, book)
-    if meta_info.get("out_of_range"):
-        # 章节号超出范围：明确告诉用户，避免 LLM 误判
-        max_ch = meta_info.get("max_chapter", 0)
-        ch_num_oob = meta_info.get("chapter", "?")
-        display, _ = ask.book_context(book_id)
-        msg = f"{display} 共 {max_ch} 章，没有第{ch_num_oob}章。"
-        add_message(sid, "user", query)
-        add_message(sid, "assistant", msg, hits=[], llm_ms=0)
-        return jsonify({"session_id": sid, "answer": msg, "hits": [],
-                        "search_ms": 0, "llm_ms": 0, "book": book_id,
-                        "intent": "meta_oob", "intent_src": "rule"})
-    if meta_filter:
-        try:
-            ensure_loaded()
-            book_client = get_book_client(book_id)
-        except Exception as e:
-            return jsonify({"error": f"模型加载失败: {e}"}), 500
-        add_message(sid, "user", query)
-        t0 = time.time()
-        chunks = meta_search(book_client, meta_filter, meta_info)
-        search_ms = int((time.time() - t0) * 1000)
-        if not chunks:
-            msg = f"未找到相关内容"
-            if meta_info.get("chapter"):
-                msg = f"未找到第{meta_info['chapter']}章的内容"
-                if meta_info.get("section"):
-                    msg += f"「{meta_info['section']}」节"
-            elif meta_info.get("topic"):
-                msg = f"未找到「{meta_info['topic']}」相关内容"
-            add_message(sid, "assistant", msg, hits=[], llm_ms=0)
-            return jsonify({"session_id": sid, "answer": msg, "hits": [],
-                            "search_ms": search_ms, "llm_ms": 0, "book": book_id,
-                            "intent": "meta", "intent_src": "rule"})
-        # 用元信息专用 prompt（不限制"严格按片段"）
-        hits_clean = [_hit_to_clean(c, score=100) for c in chunks]  # meta 召回不打分
-        prompt = build_meta_prompt(query, chunks, meta_info, book_id)
-        t0 = time.time()
-        try:
-            answer = ask.ask_llm(prompt)
-        except Exception as e:
-            return jsonify({"error": f"LLM 调用失败: {e}", "hits": hits_clean,
-                            "session_id": sid, "intent": "meta", "intent_src": "rule"}), 502
-        llm_ms = int((time.time() - t0) * 1000)
-        add_message(sid, "assistant", answer, hits=hits_clean, llm_ms=llm_ms)
-        # meta 路径也要自动给会话起标题
-        auto_title_if_new(sid, query)
-        return jsonify({
-            "session_id": sid,
-            "answer": answer,
-            "hits": hits_clean,
-            "search_ms": search_ms,
-            "llm_ms": llm_ms,
-            "book": book_id,
-            "intent": "meta",
-            "intent_src": "rule",
-            "meta": meta_info,
-        })
-
-    # 1. 意图分类（规则初筛 → LLM 兜底）
-    intent, intent_src = classify(query, history_tail=history_tail)
-
-    # 2. 闲聊路径：不检索，直接对话
-    if intent == "chitchat":
-        t0 = time.time()
-        try:
-            answer = chitchat_reply(query, history_tail=history_tail, book_id=book_id)
-        except Exception as e:
-            return jsonify({"error": f"闲聊 LLM 失败: {e}", "session_id": sid}), 502
-        llm_ms = int((time.time() - t0) * 1000)
-
-        add_message(sid, "user", query)
-        add_message(sid, "assistant", answer, hits=[], llm_ms=llm_ms)
-
-        return jsonify({
-            "session_id": sid,
-            "answer": answer,
-            "hits": [],
-            "search_ms": 0,
-            "llm_ms": llm_ms,
-            "book": book_id,
-            "intent": intent,
-            "intent_src": intent_src,
-        })
-
-    # 3. 提问/追问路径：检索 + LLM
-    try:
-        ensure_loaded()
-        book_client = get_book_client(book_id)
-    except Exception as e:
-        return jsonify({"error": f"模型加载失败: {e}"}), 500
-
-    t0 = time.time()
-    hits = ask.search(book_client, _model, query, book=book_id, top_k=top_k)
-    search_ms = int((time.time() - t0) * 1000)
-
-    add_message(sid, "user", query)
-
-    if not hits:
-        add_message(sid, "assistant", "（未命中任何片段）", hits=[], llm_ms=0)
-        return jsonify({"session_id": sid, "answer": "（未命中任何片段）", "hits": [],
-                        "search_ms": search_ms, "llm_ms": 0, "book": book_id,
-                        "intent": intent, "intent_src": intent_src})
-
-    if no_llm:
-        answer = None
-        llm_ms = 0
-    else:
-        t0 = time.time()
-        # 追问路径：把历史拼进 prompt；提问路径也拼（无害，prompt 明确说"如不依赖可忽略"）
-        prompt = build_prompt_with_history(query, hits, history_tail, book_id)
-        try:
-            answer = ask.ask_llm(prompt)
-        except Exception as e:
-            return jsonify({"error": f"LLM 调用失败: {e}", "hits": _hits_clean(hits),
-                            "session_id": sid, "intent": intent, "intent_src": intent_src}), 502
-        llm_ms = int((time.time() - t0) * 1000)
-
-    hits_clean = _hits_clean(hits)
-    add_message(sid, "assistant", answer, hits=hits_clean, llm_ms=llm_ms)
-
-    # 首问自动给会话起个标题（取问题前 30 字）
-    auto_title_if_new(sid, query)
-
-    return jsonify({
-        "session_id": sid,
-        "answer": answer,
-        "hits": hits_clean,
-        "search_ms": search_ms,
-        "llm_ms": llm_ms,
-        "book": book_id,
-        "intent": intent,
-        "intent_src": intent_src,
-    })
-
-
 def auto_title_if_new(sid: str, query: str):
     """如果会话标题还是默认"新对话"，用 query 前 30 字设为标题。"""
     with _db() as c:
@@ -711,64 +404,6 @@ def auto_title_if_new(sid: str, query: str):
         if row and row["title"] == "新对话":
             auto_title = (query[:30] + ("…" if len(query) > 30 else "")).strip()
             c.execute("UPDATE sessions SET title=?, updated_at=? WHERE id=?", (auto_title, sid, time.time()))
-
-
-def _hits_clean(hits):
-    out = []
-    for h in hits:
-        out.append({
-            "score": h["score"],
-            "book": h.get("book", ""),
-            "heading_path": h["heading_path"],
-            "source": h["source"],
-            "snippet": h["content"][:240].replace("\n", " "),
-        })
-    return out
-
-
-def _hit_to_clean(c: dict, score: int = 100) -> dict:
-    """milvus query() 返回的实体转 citation dict（meta 召回默认 score=100）。"""
-    return {
-        "score": score,
-        "book": c.get("book", ""),
-        "heading_path": c.get("heading_path", ""),
-        "source": c.get("source", ""),
-        "snippet": c.get("content", "")[:240].replace("\n", " "),
-    }
-
-
-def build_meta_prompt(query: str, chunks: list[dict], meta_info: dict, book_id: str | None = None) -> str:
-    """元信息提问专用 prompt：拿到指定章/节/主题的全文，让 LLM 自由总结/介绍。"""
-    display, author = ask.book_context(book_id)
-    who = f"{display}（{author}）" if author else display
-
-    if meta_info.get("chapter"):
-        scope = f"第{meta_info['chapter']}章「{meta_info.get('chapter_title','')}」"
-        if meta_info.get("section"):
-            scope += f"「{meta_info['section']}」节"
-    elif meta_info.get("topic"):
-        scope = f"「{meta_info['topic']}」主题"
-    else:
-        scope = "相关内容"
-
-    parts = []
-    for i, c in enumerate(chunks, 1):
-        loc = c.get("heading_path", "")
-        parts.append(f"[{i}] {loc}\n{c.get('content','')}")
-    context = "\n\n".join(parts)
-
-    return f"""你是{who}的读书助手。用户询问的是 {scope}。
-
-下面是该范围按书内顺序排列的全部内容（可能较长）。请根据用户的具体问题：
-1. 如果用户问"是什么/讲什么/主要内容"：用结构化方式总结的核心主题、关键概念、典型应用场景。
-2. 如果用户问某个具体概念：定位到相关片段，直接回答并标注引用 [N]。
-3. 回答用中文，分点呈现时使用 markdown，每条 200-400 字。
-
----- {scope} 全文 ----
-{context}
-
----- 用户问题 ----
-{query}"""
 
 
 @app.route("/api/sessions", methods=["GET"])
@@ -887,21 +522,6 @@ def share_delete(token):
     """DELETE /api/share/<token> → 撤销（快照数据保留，只有权限位翻转）。"""
     ok = shares.revoke(token)
     return jsonify({"ok": True}) if ok else (jsonify({"error": "分享不存在或已撤销"}), 404)
-
-
-@app.route("/api/share", methods=["POST"])
-def _route_share_create():
-    return share_create()
-
-
-@app.route("/s/<token>")
-def _route_share_view(token):
-    return share_view(token)
-
-
-@app.route("/api/share/<token>", methods=["DELETE"])
-def _route_share_delete(token):
-    return share_delete(token)
 
 
 @app.route("/api/chapter/<book_id>/<path:rel>")
@@ -2105,6 +1725,5 @@ function closeMobile() {
 """
 
 
-if __name__ == "__main__":
-    # 仅本机访问，由任务101 反代 /t/ragbook/ 过来
-    app.run(host="127.0.0.1", port=82, debug=False, threaded=True)
+# 本文件不再有独立入口 —— 线上服务是 server.py（端口 83）。
+# 单独调试用：python3 server.py
