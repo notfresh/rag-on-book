@@ -571,7 +571,7 @@ INDEX_HTML = r"""<!doctype html>
     --fg:#e6e9ee; --fg-dim:#9aa4b2; --fg-faint:#6b7686;
     --accent:#d9a441; --accent-soft:rgba(217,164,65,.12); --accent-line:rgba(217,164,65,.3);
     --user:#1c2430; --user-line:#2b3644;
-    --ok:#5fb98b; --radius:10px; --radius-sm:7px;
+    --ok:#5fb98b; --danger:#e08585; --radius:10px; --radius-sm:7px;
     --sidebar-w:268px; --toc-w:230px;
     --font:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;
     --mono:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,monospace;
@@ -685,7 +685,7 @@ INDEX_HTML = r"""<!doctype html>
                     padding:9px 13px; white-space:pre-wrap; display:inline-block; max-width:100%; }
   .msg.assistant .body { font-size:14.2px; }
   /* ---------- 进度卡 + 停止（2026-12-27）---------- */
-  .prog-card { border:1px solid var(--line); border-radius:var(--radius);
+  .prog-card { border:1px solid var(--line-soft); border-radius:var(--radius);
                padding:10px 12px; background:var(--surface); display:flex;
                flex-direction:column; gap:6px; }
   .prog-head { display:flex; align-items:center; gap:8px; font-size:13.5px; color:var(--fg); }
@@ -698,8 +698,9 @@ INDEX_HTML = r"""<!doctype html>
   @keyframes spin { to { transform:rotate(360deg); } }
   .stop-btn { align-self:flex-start; padding:4px 14px; font-size:12px; cursor:pointer;
               background:transparent; color:var(--fg-dim); border:1px solid var(--line);
-              border-radius:var(--radius-sm); }
-  .stop-btn:hover:not(:disabled) { border-color:var(--accent-line); color:var(--accent); }
+              border-radius:var(--radius-sm); font-family:inherit;
+              transition:border-color .15s, color .15s; }
+  .stop-btn:hover:not(:disabled) { border-color:var(--danger); color:var(--danger); }
   .stop-btn:disabled { opacity:.5; cursor:default; }
   .msg .body h1, .msg .body h2, .msg .body h3 { margin:14px 0 7px; line-height:1.35; font-weight:600; }
   .msg .body h1 { font-size:18px; } .msg .body h2 { font-size:16px; } .msg .body h3 { font-size:14.5px; }
@@ -726,7 +727,7 @@ INDEX_HTML = r"""<!doctype html>
   .msg .acts .act:hover { background:var(--surface-2); color:var(--fg); }
   .msg .acts .act:active { transform:scale(.94); }
   .msg .acts .act.ok { color:var(--accent); }
-  .msg .acts .act.fail { color:#e08585; }
+  .msg .acts .act.fail { color:var(--danger); }
   @media (hover:none) { .msg .acts .act { color:var(--fg-dim); } }
 
   /* ---------- 分享：选择模式 ---------- */
@@ -1719,7 +1720,7 @@ async function openSource(book, source, anchor, msgDiv) {
       }
     }
   } catch (e) {
-    $drawerBody.innerHTML = '<div style="color:#e08585">加载失败：' + escape(e.message) + '</div>';
+    $drawerBody.innerHTML = '<div style="color:var(--danger)">加载失败：' + escape(e.message) + '</div>';
   }
 }
 function closeDrawer() {
