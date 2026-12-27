@@ -684,6 +684,23 @@ INDEX_HTML = r"""<!doctype html>
   .msg.user .body { background:var(--user); border:1px solid var(--user-line); border-radius:var(--radius);
                     padding:9px 13px; white-space:pre-wrap; display:inline-block; max-width:100%; }
   .msg.assistant .body { font-size:14.2px; }
+  /* ---------- 进度卡 + 停止（2026-12-27）---------- */
+  .prog-card { border:1px solid var(--line); border-radius:var(--radius);
+               padding:10px 12px; background:var(--surface); display:flex;
+               flex-direction:column; gap:6px; }
+  .prog-head { display:flex; align-items:center; gap:8px; font-size:13.5px; color:var(--fg); }
+  .prog-head .spacer { flex:1; }
+  .prog-time { font-size:12px; color:var(--fg-faint); font-variant-numeric:tabular-nums; }
+  .prog-stats { font-size:12px; color:var(--fg-dim); }
+  .spinner { width:13px; height:13px; border:2px solid var(--line); border-top-color:var(--accent);
+             border-radius:50%; display:inline-block; animation:spin .8s linear infinite;
+             flex-shrink:0; }
+  @keyframes spin { to { transform:rotate(360deg); } }
+  .stop-btn { align-self:flex-start; padding:4px 14px; font-size:12px; cursor:pointer;
+              background:transparent; color:var(--fg-dim); border:1px solid var(--line);
+              border-radius:var(--radius-sm); }
+  .stop-btn:hover:not(:disabled) { border-color:var(--accent-line); color:var(--accent); }
+  .stop-btn:disabled { opacity:.5; cursor:default; }
   .msg .body h1, .msg .body h2, .msg .body h3 { margin:14px 0 7px; line-height:1.35; font-weight:600; }
   .msg .body h1 { font-size:18px; } .msg .body h2 { font-size:16px; } .msg .body h3 { font-size:14.5px; }
   .msg .body p { margin:7px 0; }
@@ -1270,6 +1287,81 @@ async function delSession(ev, sid) {
   await loadSessions();
 }
 
+// ── 进度 + 停止（2026-12-27）────────────────────────────────────────
+// task_id 前端生成 —— api/ask 是阻塞的，响应回来之前拿不到任何 id，
+// 就没法拉进度、也没法喊停。自己在发请求那一刻就知道最省事。
+let CURRENT_TASK = null;
+let PROGRESS_TIMER = null;
+
+function newTaskId() {
+  return 't' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+}
+
+function showProgress(taskId) {
+  const div = document.createElement('div');
+  div.className = 'msg assistant';
+  div.id = 'progressBox';
+  div.innerHTML = `<div class="avatar">书</div>
+    <div class="body">
+      <div class="prog-card">
+        <div class="prog-head">
+          <span class="spinner"></span>
+          <span id="progAction">正在检索这本书…</span>
+          <span class="spacer"></span>
+          <span class="prog-time" id="progTime">0s</span>
+        </div>
+        <div class="prog-stats" id="progStats">第 0 轮 · 0 次工具调用</div>
+        <button class="btn stop-btn" id="stopBtn">停止</button>
+      </div>
+    </div>`;
+  $msgs.appendChild(div);
+  div.querySelector('#stopBtn').addEventListener('click', stopRun);
+  $msgs.scrollTop = $msgs.scrollHeight;
+  PROGRESS_TIMER = setInterval(() => pollProgress(taskId), 1500);
+}
+
+async function pollProgress(taskId) {
+  try {
+    const r = await fetch(BASE+'api/progress');
+    const d = await r.json();
+    const task = (d.tasks || []).find(t => t.task_id === taskId);
+    if (!task) return;   // 任务已结束 —— 不用管，等 ask 返回
+    const p = task.progress || {};
+    const act = document.getElementById('progAction');
+    const st = document.getElementById('progStats');
+    const tm = document.getElementById('progTime');
+    if (act && p.current_action) act.textContent = p.current_action;
+    if (st) st.textContent = `第 ${p.turn || 0} 轮 · ${p.tool_calls || 0} 次工具调用`;
+    if (tm) tm.textContent = Math.round(task.elapsed_s || 0) + 's';
+  } catch (e) {
+    // 轮询失败不打扰用户，但要留痕（静默 catch 会藏住真 bug）
+    console.warn('[ragbook] 进度轮询失败:', e && e.message ? e.message : e);
+  }
+}
+
+function clearProgress() {
+  if (PROGRESS_TIMER) { clearInterval(PROGRESS_TIMER); PROGRESS_TIMER = null; }
+  const box = document.getElementById('progressBox');
+  if (box) box.remove();
+  CURRENT_TASK = null;
+}
+
+async function stopRun() {
+  if (!CURRENT_TASK) return;
+  const btn = document.getElementById('stopBtn');
+  if (btn) { btn.disabled = true; btn.textContent = '停止中…'; }
+  try {
+    await fetch(BASE+'api/stop', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({ task_id: CURRENT_TASK })
+    });
+    const act = document.getElementById('progAction');
+    if (act) act.textContent = '正在停止…';
+  } catch (e) {
+    if (btn) { btn.disabled = false; btn.textContent = '停止'; }
+  }
+}
+
 async function send() {
   const q = $q.value.trim();
   if (!q) return;
@@ -1285,14 +1377,19 @@ async function send() {
   $q.style.height = 'auto';
   removeEmpty();
   appendMsg('user', q);
-  const placeholder = appendMsg('assistant', '正在检索 + 生成回答…');
+
+  // 进度卡 + 停止（超 5 秒内核自动汇报动作）
+  // 进度卡本身就是"正在跑"的指示 —— 不再另起一个「正在检索…」占位消息，
+  // 否则屏幕上两条都在说"在跑"，冗余。
+  CURRENT_TASK = newTaskId();
+  showProgress(CURRENT_TASK);
 
   const ctrl = new AbortController();
   const guard = setTimeout(() => ctrl.abort(), 120000);
   try {
     const r = await fetch(BASE+'api/ask', {
       method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({ query:q, session_id:SID, top_k:5, book:BOOK }),
+      body: JSON.stringify({ query:q, session_id:SID, top_k:5, book:BOOK, task_id:CURRENT_TASK }),
       signal: ctrl.signal
     });
     const raw = await r.text();
@@ -1300,7 +1397,7 @@ async function send() {
     if (raw && (r.headers.get('content-type') || '').includes('application/json')) {
       try { d = JSON.parse(raw); } catch { d = null; }
     }
-    placeholder.remove();
+    clearProgress();
     if (!d) {
       appendMsg('assistant', `⚠️ 服务响应异常（HTTP ${r.status}）。若回答已生成会自动显示，否则请稍后重试。`);
       try { await loadSession(SID); } catch {}
@@ -1308,7 +1405,8 @@ async function send() {
       appendMsg('assistant', '⚠️ ' + d.error, d.hits || []);
     } else {
       const intentTag = d.intent ? ` · ${d.intent}[${d.intent_src}]` : '';
-      appendMsg('assistant', d.answer || '（无回答）', d.hits || [],
+      const stopped = (d.agent_stats || {}).exit_reason === 'stopped_by_user';
+      appendMsg('assistant', stopped ? '（已被你停止）' : (d.answer || '（无回答）'), d.hits || [],
                 `检索 ${d.search_ms}ms · LLM ${d.llm_ms}ms${intentTag}`);
       SID = d.session_id;
       localStorage.setItem('ragbook_sid', SID);
@@ -1318,7 +1416,7 @@ async function send() {
       if (item) $title.textContent = item.querySelector('.title > div').textContent;
     }
   } catch (e) {
-    placeholder.remove();
+    clearProgress();
     if (e.name === 'AbortError') {
       appendMsg('assistant', '⏳ 生成超时被中断。回答可能仍在生成：请稍等几秒刷新查看，或重新发送问题。');
     } else {
