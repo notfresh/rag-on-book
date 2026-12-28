@@ -1,0 +1,20 @@
+{
+  "id": "go-interpreter",
+  "title": "用Go语言自制解释器",
+  "subtitle": "Writing an Interpreter in Go · 从零开始，自己写一门语言",
+  "author": "[德] 索斯藤·鲍尔（Thorsten Ball）著 / 孙波翔 译",
+  "kind": "ocr_book",
+  "ocr_json": "source/ocr-layout.json",
+  "meta": {
+    "kind": "chapter",
+    "ocr_layout": {
+      "profile": "go-interpreter"
+    },
+    "suggestions": [
+      "词法分析器是怎么实现的？",
+      "普拉特解析法怎么用？",
+      "第3章讲了什么？",
+      "Monkey 的宏系统是怎么做的？"
+    ]
+  }
+}

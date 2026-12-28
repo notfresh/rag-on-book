@@ -102,6 +102,7 @@ cd /root/projects/rag-on-book
 |---|---|---|
 | `default` | 黄仁勋：英伟达之芯 | 章＝「第N章」独立成行、章名在下一行；卷＝`第一部分`；收尾区域＝后记 |
 | `nvidia-way` | 英伟达之道 | 章＝纯数字同行 `### 01 痛苦与磨难`；卷带副标题；收尾区域＝结语；过滤水印块；丢弃参考文献/脚注 |
+| `go-interpreter` | 用Go语言自制解释器 | **页眉按 y 切**（y<160 整块丢，跨带剥前缀）；小节＝`N.M` 编号标题；代码块独立成段；丢水印/目录；封底整页丢；标题 CJK 空格归一 |
 
 一个 profile 是个普通 dict，字段与含义：
 
@@ -117,6 +118,29 @@ cd /root/projects/rag-on-book
 | `ignore_heading_re` | 脏标题过滤（盗版水印、`※` 之类冒充小节名的块） |
 | `skip_labels` | 整类丢弃的块标签。**丢弃数量会在 parse 时打印**，不允许静默消失 |
 | `afterword_words` / `afterword_label` | 收尾区域的触发词和它在定位链/文件名里的叫法 |
+
+### 可选规则（没配 = 老行为，老书零影响）
+
+这几项只在 `go-interpreter` 里用，全部走 `prof.get(...)` 取，**没配的 profile 走原逻辑**，
+所以加它们不影响 `default` / `nvidia-way` 的产出（回归验证：4 本老书 parsed.jsonl 字节级不变）。
+
+| 字段 | 作用 | 用它的书 |
+|---|---|---|
+| `header_band_y` | **页眉带 y 上限**。`y0 < 阈值` 且 `y1 <= 阈值` → 整块丢（页眉/页码）；`y1 > 阈值` → OCR 把页眉和正文/代码粘成一块，剥前缀 | go-interpreter |
+| `running_head_re` | 上面那个「页眉+代码粘连」的页眉前缀正则 | go-interpreter |
+| `drop_block_re` | 整块丢弃（水印、目录点线） | go-interpreter |
+| `code_labels` | 哪些标签是代码块（独立成段，不跟正文合并） | go-interpreter |
+| `section_re` | 小节编号标题正则（`N.M` / `N.M.K`）—— 从**正文 text 块**里认小节 | go-interpreter |
+| `section_title_max_len` | 小节名长度上限（太长的不是标题） | go-interpreter |
+| `junk_section_re` | 假标题（`• 项目符号` / `—— 署名` / `2. 步骤项`） | go-interpreter |
+| `junk_heading_re` | 假标题块（OCR 把代码标识符 `len` 误标成标题） | go-interpreter |
+| `skip_page_ranges` | 整页丢弃（封底/广告页） | go-interpreter |
+| `front_matter_words` | 前置区域重置词。本书「致谢」(p6) 在「前言」(p7) **之前**，没有重置词的话前言会被吞进致谢 | go-interpreter |
+| `chapter_title_from_heading` | 章名从紧随其后的 `doc_title` 块取（本书第 3 章：裸「第3章」+ 独立 doc_title「求 值」） | go-interpreter |
+| `cjk_space_titles` | 标题里的 CJK 空格归一（「求 值」→「求值」） | go-interpreter |
+
+**页眉必须按 y 切，不能按 x**：本书页眉左右随奇偶页互换（偶数页「第N章 章名」在左，
+奇数页「N.M 小节名」在右）。按 x 分带会把页眉正文混在一起 —— 实测 500 个页眉块。
 
 新增一本书＝跑一遍校准 + 在 `PROFILES` 里加一条 dict。改完之后：
 

@@ -106,7 +106,57 @@ _PROFILE_NVIDIA_WAY = {
     "afterword_label": "结语",
 }
 
-PROFILES = {p["name"]: p for p in (_PROFILE_DEFAULT, _PROFILE_NVIDIA_WAY)}
+# 《用Go语言自制解释器》（293 页，图灵程序设计丛书）
+# 与前两本的结构差异（全部实测，2026-12-28）：
+#   页眉带 = y0 < 160：偶数页「第N章 章名」、奇数页「N.M 小节名」、页码
+#     —— **必须按 y 切，不能按 x**：本书页眉左右随奇偶页互换，按 x 分带会全错。
+#   章  = doc_title 块「第N章\n章名」（第3章例外：text 块「第3章」+ 独立 doc_title「求 值」）
+#   小节 = N.M / N.M.K 编号标题（doc_title / paragraph_title），另有 1 个落在正文 text 块
+#   代码 = algorithm 块（726 块）—— OCR 把代码换行压平了，一块就是一行
+#   16 个代码块被 OCR 把页眉和代码**粘成一块**（"第 2 章 语法分析return } } func ..."）
+#     → 用 running_head_re 剥掉页眉前缀，代码本体保留
+#   水印 53 块「图灵社区会员…专享 尊重版权」+ 目录 1 块（点线）→ 整块丢弃
+#   标题里的 CJK 空格（「求 值」「致 谢」）必须归一，否则区域词/小节名都对不上
+#   没有卷、没有后记；前���（版权页/致谢/前言/目录）全归「前置」
+_PROFILE_GO_INTERPRETER = {
+    **_PROFILE_DEFAULT,
+    "name": "go-interpreter",
+    # 正文列 x0 实测 110~190（缩进段 176~190）；345+ 是水印/封底（已被 drop 规则清掉）
+    "body_x_max": 200,
+    "center_x_min": 345,
+    "center_x_max": 460,
+    "continue_min_len": 15,
+    # 章 = doc_title「第N章 词法分析」（同行带章名）；第3章是 text 块裸「第3章」
+    # title 组允许为空 —— 裸「第3章」必须能匹配上（否则第3章整章丢失）
+    "chapter_re": re.compile(r'^\s*第\s*(\d+)\s*章\s*(?P<title>.*?)\s*$'),
+    "chapter_scan": "both",
+    # 第3章的章名「求 值」是**独立的 doc_title 块**（跟在裸「第3章」后面）→ 允许从标题块取章名
+    "chapter_title_from_heading": True,
+    # 小节 = N.M / N.M.K 编号标题（正文里也有 1 个 → 从 text 块里认出来）
+    "section_re": re.compile(r'^\s*(\d+\.\d+(?:\.\d+)?)\s+(\S.*)$'),
+    "section_title_max_len": 60,
+    "code_labels": ("algorithm",),
+    # 页眉带：y0 < 160。整块在带内 → 丢；跨带 → 剥页眉前缀
+    "header_band_y": 160,
+    "running_head_re": re.compile(
+        r'^\s*(?:\d{1,3}\s*)?\|?\s*[第弟]\s*\d+\s*章[\s\u4e00-\u9fff]{0,14}'),
+    # 目录（点线）和水印整块丢弃
+    "drop_block_re": re.compile(r'\.{4,}|专享\s*尊重版权'),
+    # 列表项/步骤项（「• 中缀表达式」「2. 完成遍历」「### —— 徐新华」）不是小节标题 → 不当小节
+    "junk_section_re": re.compile(r'^\s*(?:[•·]|——|\d+\.\s)'),
+    # 只有拉丁字母/符号的标题块（"len"）是 OCR 把代码标识符误标成标题 → 不当小节
+    "junk_heading_re": re.compile(r'^\s*[A-Za-z_][A-Za-z0-9_()\[\]]*\s*$'),
+    # 封底（p291~292）是二维码+推荐语，不是正文 → 整页丢弃
+    "skip_page_ranges": ((291, 292),),
+    # 本书的「致谢」(p6) 在「前言」(p7) **之前** → 前言需要把区域重置回「前置」
+    "front_matter_words": ("前言",),
+    # 标题里的 CJK 空格要归一（「求 值」→「求值」）
+    "cjk_space_titles": True,
+    # 封底的版权/定价/扫码等块不是正文
+    "skip_labels": ("footnote", "footer", "vision_footnote", "header_image", "footer_image"),
+}
+
+PROFILES = {p["name"]: p for p in (_PROFILE_DEFAULT, _PROFILE_NVIDIA_WAY, _PROFILE_GO_INTERPRETER)}
 
 
 def get_profile(book: dict) -> dict:
@@ -194,8 +244,26 @@ def _build_items(pages: list[list[dict]], prof: dict | None = None):
     skip_labels = tuple(prof["skip_labels"])
     scan_text = prof["chapter_scan"] == "both"
 
+    # ---- profile 驱动的可选规则（没配 = 老行为，default/nvidia-way 不受影响）----
+    header_band_y = prof.get("header_band_y")        # 页眉带 y 上限
+    running_head_re = prof.get("running_head_re")    # 页眉前缀（OCR 把它和代码粘成一块）
+    drop_block_re = prof.get("drop_block_re")        # 整块丢弃（水印/目录）
+    code_labels = tuple(prof.get("code_labels") or ())
+    section_re = prof.get("section_re")              # 小节编号标题（N.M / N.M.K）
+    junk_section_re = prof.get("junk_section_re")    # 假标题（项目符号/步骤项）
+    section_title_max_len = prof.get("section_title_max_len")
+    cjk_space_titles = prof.get("cjk_space_titles")  # 标题里的 CJK 空格归一
+    skip_page_ranges = prof.get("skip_page_ranges") or ()   # 整页丢弃（封底等）
+    junk_heading_re = prof.get("junk_heading_re")    # 假标题块（OCR 误标的代码标识符）
+
     items = []
     skipped = {}
+
+    def _norm_title(t: str) -> str:
+        """标题归一（目前只有 CJK 空格：'求 值' → '求值'）。"""
+        if cjk_space_titles:
+            t = re.sub(r'(?<=[一-鿿])\s+(?=[一-鿿])', '', t)
+        return t
 
     def _part_title(line):
         m = part_re.match(line)
@@ -213,6 +281,10 @@ def _build_items(pages: list[list[dict]], prof: dict | None = None):
         return num, title
 
     for pi, blocks in enumerate(pages):
+        # 整页丢弃（封底/广告页）—— profile 指定
+        if any(a <= pi <= b for a, b in skip_page_ranges):
+            skipped["_page"] = skipped.get("_page", 0) + len(blocks)
+            continue
         for b in blocks:
             label = b["label"]
             content = b["content"]
@@ -221,6 +293,29 @@ def _build_items(pages: list[list[dict]], prof: dict | None = None):
                 continue
             if not content:
                 continue
+
+            # ---- 页眉带（profile 才有；没配 = 老行为）----
+            # 整块落在带内 = 页眉/页码 → 丢；跨带 = OCR 把页眉和正文/代码粘成一块 → 剥页眉前缀
+            if header_band_y is not None:
+                y0 = b["bbox"][1] if b["bbox"] else 0
+                y1 = b["bbox"][3] if b["bbox"] else 0
+                if y0 < header_band_y:
+                    if y1 <= header_band_y:
+                        skipped["_header"] = skipped.get("_header", 0) + 1
+                        continue
+                    if running_head_re:
+                        m = running_head_re.match(content)
+                        if m:
+                            content = content[m.end():].lstrip()
+                            skipped["_running_head"] = skipped.get("_running_head", 0) + 1
+                            if not content:
+                                continue
+
+            # ---- 水印 / 目录（点线）：整块丢弃 ----
+            if drop_block_re and drop_block_re.search(content):
+                skipped["_dropped"] = skipped.get("_dropped", 0) + 1
+                continue
+
             if label == "table":
                 # 表格转成「名：说明」的文本行入正文流 —— 人物关系表有真实信息，
                 # 直接丢会漏内容（致谢章的 5 张人物表）。表格本身另存结构化产物。
@@ -235,7 +330,7 @@ def _build_items(pages: list[list[dict]], prof: dict | None = None):
                     items.append({"kind": "chapter_open", "page": pi,
                                   "num": ch[0], "title": ch[1]})
                     continue
-                title = _clean_title(content)
+                title = _norm_title(_clean_title(content))
                 # 卷标记也可能是标题块（"## 第一部分 创业初期 —1993年"）—— 两个分支都要查
                 pt = _part_title(flat) or _part_title(title)
                 if pt:
@@ -245,10 +340,23 @@ def _build_items(pages: list[list[dict]], prof: dict | None = None):
                 if ignore_re and ignore_re.match(title):
                     skipped["_junk_heading"] = skipped.get("_junk_heading", 0) + 1
                     continue
+                # 假标题（项目符号列表项 / 步骤项 / 推荐语署名）—— 不是小节名
+                if junk_section_re and junk_section_re.match(title):
+                    skipped["_junk_heading"] = skipped.get("_junk_heading", 0) + 1
+                    continue
+                # 假标题（OCR 把代码标识符误标成标题，如 "len"）—— 不是小节名
+                if junk_heading_re and junk_heading_re.match(title):
+                    skipped["_junk_heading"] = skipped.get("_junk_heading", 0) + 1
+                    continue
                 items.append({
                     "kind": "heading", "page": pi, "label": label,
                     "title": title, "raw": content,
                 })
+                continue
+            # 代码块（profile 指定 code_labels）：OCR 把换行压平了，一块就是一行
+            if label in code_labels:
+                items.append({"kind": "code", "page": pi, "content": content,
+                              "zone": "body", "raw": content})
                 continue
             # text 块：按行拆（OCR 里 text 块基本一行一段；偶有多行）
             x0 = b["bbox"][0] if b["bbox"] else 0
@@ -265,6 +373,17 @@ def _build_items(pages: list[list[dict]], prof: dict | None = None):
                 if pt:
                     items.append({"kind": "part_marker", "page": pi, "title": pt})
                     continue
+                # 小节编号标题（N.M / N.M.K）出现在正文 text 块里 —— 少数书会这样
+                if section_re:
+                    m = section_re.match(line)
+                    if m and not (junk_section_re and junk_section_re.match(line)):
+                        # 标题保留编号（"3.7 return 语句"），跟 heading 块的小节名口径一致
+                        s_title = _norm_title(line.strip())
+                        if (not section_title_max_len
+                                or len(s_title) <= section_title_max_len):
+                            items.append({"kind": "section", "page": pi,
+                                          "title": s_title})
+                            continue
                 items.append({"kind": "text", "page": pi, "content": line,
                               "zone": _zone(x0, prof), "raw": content})
     return items, skipped
@@ -279,6 +398,7 @@ def _resolve_chapter_titles(items: list[dict], prof: dict | None = None) -> None
     """
     prof = prof or PROFILES["default"]
     max_len = prof["chapter_title_max_len"]
+    from_heading = prof.get("chapter_title_from_heading")
     for i, it in enumerate(items):
         if it["kind"] != "chapter_open":
             continue
@@ -292,11 +412,17 @@ def _resolve_chapter_titles(items: list[dict], prof: dict | None = None) -> None
                 title = nx["content"]
                 nx["consumed"] = True      # 标题行不再当正文段
                 break
+            # 有些书：章号独立成行（text「第3章」），章名是**紧随其后的标题块**
+            # （doc_title「求 值」）—— 正文里找不到短文本行，只能从标题块取
+            if from_heading and nx["kind"] == "heading" and nx.get("label") == "doc_title":
+                title = nx["title"]
+                nx["consumed"] = True      # 它是章名，不能再当小节名
+                break
         it["title"] = title
 
 
 def _region_words_hit(title: str, prof: dict) -> str | None:
-    """标题是不是区域边界词？返回 'afterword' / 'thanks' / 'guide' / None。"""
+    """标题是不是区域边界词？返回 'afterword' / 'thanks' / 'guide' / 'front' / None。"""
     for w in prof["afterword_words"]:
         if title == w:
             return "afterword"
@@ -306,6 +432,11 @@ def _region_words_hit(title: str, prof: dict) -> str | None:
     for w in prof["guide_words"]:
         if w in title:
             return "guide"
+    # 前置区域的重置词（如「前言」）：本书的「致谢」在「前言」**之前**，
+    # 固定优先级会把前言也吞进致谢 —— 用重置词把区域拉回「前置」
+    for w in prof.get("front_matter_words") or ():
+        if title == w:
+            return "front"
     return None
 
 
@@ -379,6 +510,20 @@ def _build_paragraphs(items: list[dict], prof: dict | None = None) -> list[dict]
             cur_section = title
             continue
 
+        # 小节编号标题（N.M）出现在正文 text 块里 —— 和 heading 块同义
+        if kind == "section" and not it.get("consumed"):
+            flush()
+            cur_section = it["title"]
+            continue
+
+        # 代码块：独立成段，不跟正文合并（合并会把代码和散文搅在一起）
+        if kind == "code":
+            flush()
+            paras.append({"content": it["content"], "pages": [it["page"]],
+                          "zone": "body", "chapter": cur_chapter,
+                          "section": cur_section})
+            continue
+
         if kind != "text" or it.get("consumed"):
             continue
 
@@ -417,12 +562,12 @@ def _detect_boundaries(items: list[dict], prof: dict | None = None) -> dict:
     区域词来自 profile —— 换出版社叫法完全不同（尾声 / 附录 / 推荐序 / 译后记）。
     """
     prof = prof or PROFILES["default"]
-    out = {"afterword": None, "thanks": None, "guide": None}
+    out = {"afterword": None, "thanks": None, "guide": None, "front": None}
     for it in items:
         if it["kind"] != "heading":
             continue
         hit = _region_words_hit(it["title"], prof)
-        if hit and out[hit] is None:
+        if hit and out.get(hit) is None:
             out[hit] = it["page"]
     return out
 
@@ -470,6 +615,10 @@ def _group_sections(paras, boundaries, guide_articles, prof: dict | None = None)
 
 def _region_of(page, boundaries, prof: dict | None = None):
     prof = prof or PROFILES["default"]
+    # 前置重置词（本书「前言」在「致谢」之后）→ 先判，否则前言会被吞进致谢
+    if prof.get("front_matter_words"):
+        if boundaries.get("front") is not None and page >= boundaries["front"]:
+            return "前置"
     if boundaries["guide"] is not None and page >= boundaries["guide"]:
         return "导读"
     if boundaries["thanks"] is not None and page >= boundaries["thanks"]:
