@@ -22,7 +22,8 @@ import os
 import sqlite3
 import time
 
-_DB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "shares.db")
+_DB = os.environ.get("RAGBOOK_SHARES_DB_PATH") or os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "data", "shares.db")
 
 _PREFIX = "ragbook-share|"   # 换前缀 = 所有旧链接失效，别乱改
 _TOKEN_LEN = 20

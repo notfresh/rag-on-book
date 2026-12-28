@@ -405,7 +405,12 @@ def auto_title_if_new(sid: str, query: str):
         row = c.execute("SELECT title FROM sessions WHERE id=?", (sid,)).fetchone()
         if row and row["title"] == "新对话":
             auto_title = (query[:30] + ("…" if len(query) > 30 else "")).strip()
-            c.execute("UPDATE sessions SET title=?, updated_at=? WHERE id=?", (auto_title, sid, time.time()))
+            # 参数顺序必须跟 SQL 的占位符顺序一致：title, updated_at, id
+            # （2026-12-28 修：这里原本传的是 (auto_title, sid, time.time())，
+            #  sid 填进了 updated_at、time 填进了 id → WHERE 匹配不到任何行，
+            #  rowcount=0，标题从来没被自动设置过。）
+            c.execute("UPDATE sessions SET title=?, updated_at=? WHERE id=?",
+                      (auto_title, time.time(), sid))
 
 
 @app.route("/api/sessions", methods=["GET"])
@@ -456,6 +461,78 @@ def api_session(sid):
 # 三个 handler 都写成**普通函数**，由 web.py 和本仓的 server.py 各自
 # 用 @route 挂载。逻辑只此一份，server.py 不复制函数体
 # （这是修 rename/source 路由漂移时定下的做法）。
+#
+# **gitchat 也复用这里的逻辑**（2026-12-28）—— 它也有分享，
+# 挑轮次 + 组 payload 的规则必须两边一致，否则"同一批消息两个应用选出来不一样"。
+# 差异只有两处，用参数注入，不写 if(host) 分支：
+#   - label_resolver：会话绑定的对象的显示名（书名 / 仓库名）
+#   - share_page.render_page 的 hits_html_fn：证据卡片的形状不同
+
+
+class ShareError(Exception):
+    """分享参数/状态错误。status 给 HTTP 状态码。"""
+
+    def __init__(self, message: str, status: int = 400):
+        super().__init__(message)
+        self.message = message
+        self.status = status
+
+
+def collect_share_snapshot(sid: str, message_ids, label_resolver=None,
+                           default_title: str = "新对话"):
+    """挑出选中的轮次，组装成快照 payload。
+
+    返回 (meta, payload)：
+      meta    = {"ids": [...], "title": str, "label": str}
+      payload = [{"role","content","hits","llm_ms"}]
+
+    label_resolver：可选回调，把 sessions.book 里的 id 转成**给人看的名字**
+    （ragbook → 书名，gitchat → 仓库显示名）。None → 原样用 id。
+    default_title：会话没标题时的兜底（ragbook → "读书问答"，gitchat → "代码考古"）。
+
+    抛 ShareError：会话不存在（404）/ message_ids 非法或选中的轮次不在会话里（400）。
+    """
+    with _db() as c:
+        sess = c.execute("SELECT title, book FROM sessions WHERE id=?", (sid,)).fetchone()
+        rows = c.execute(
+            "SELECT id, role, content, hits, llm_ms FROM messages WHERE session_id=? ORDER BY id",
+            (sid,),
+        ).fetchall()
+    if not rows:
+        raise ShareError("会话不存在或为空", 404)
+
+    want = set()
+    for i in message_ids:
+        try:
+            want.add(int(i))
+        except (TypeError, ValueError):
+            raise ShareError(f"message_ids 里有非法值: {i!r}")
+    picked = [r for r in rows if r["id"] in want]
+    if not picked:
+        raise ShareError("选中的轮次不在这段会话里")
+
+    payload = [{
+        "role": r["role"],
+        "content": r["content"],
+        "hits": json.loads(r["hits"] or "[]"),
+        "llm_ms": r["llm_ms"],
+    } for r in picked]
+    title = ((sess["title"] if sess else "") or "").strip() or default_title
+    label = (sess["book"] if sess else "") or ""
+    if label_resolver:
+        label = label_resolver(label) or label
+    return {"ids": [r["id"] for r in picked], "title": title, "label": label}, payload
+
+
+def _book_label(book_id: str) -> str:
+    """书 id → 书名。分享页要给人看，不是给程序看。"""
+    if not book_id:
+        return ""
+    try:
+        return books_mod.get_book(book_id).get("title") or book_id
+    except Exception:
+        return book_id
+
 
 def share_create():
     """POST /api/share {session_id, message_ids:[...]} → {token, url}
@@ -469,42 +546,14 @@ def share_create():
     if not sid or not ids:
         return jsonify({"error": "session_id 和 message_ids 必填"}), 400
 
-    with _db() as c:
-        sess = c.execute("SELECT title, book FROM sessions WHERE id=?", (sid,)).fetchone()
-        rows = c.execute(
-            "SELECT id, role, content, hits, llm_ms FROM messages WHERE session_id=? ORDER BY id",
-            (sid,),
-        ).fetchall()
-    if not rows:
-        return jsonify({"error": "会话不存在或为空"}), 404
+    try:
+        meta, payload = collect_share_snapshot(sid, ids, label_resolver=_book_label,
+                                               default_title="读书问答")
+    except ShareError as e:
+        return jsonify({"error": e.message}), e.status
 
-    want = set()
-    for i in ids:
-        try:
-            want.add(int(i))
-        except (TypeError, ValueError):
-            return jsonify({"error": f"message_ids 里有非法值: {i!r}"}), 400
-    picked = [r for r in rows if r["id"] in want]
-    if not picked:
-        return jsonify({"error": "选中的轮次不在这段会话里"}), 400
-
-    payload = [{
-        "role": r["role"],
-        "content": r["content"],
-        "hits": json.loads(r["hits"] or "[]"),
-        "llm_ms": r["llm_ms"],
-    } for r in picked]
-    title = ((sess["title"] if sess else "") or "").strip() or "读书问答"
-    book_id = (sess["book"] if sess else "") or ""
-    # 存书名而不是书 id —— 分享页要给人看，不是给程序看
-    book = book_id
-    if book_id:
-        try:
-            book = books_mod.get_book(book_id).get("title") or book_id
-        except Exception:
-            book = book_id
     token, created = shares.create_or_revive(
-        sid, [r["id"] for r in picked], title, payload, book)
+        sid, meta["ids"], meta["title"], payload, meta["label"])
     return jsonify({"ok": True, "token": token, "url": "/s/" + token, "created": created})
 
 
@@ -517,7 +566,9 @@ def share_view(token):
             "<body style='background:#0b0d10;color:#a8b0bd;font:15px/1.7 sans-serif;"
             "text-align:center;padding:80px 20px'>这份分享不存在，或已被作者撤销。</body>",
             status=404, mimetype="text/html")
-    return Response(share_page.render_page(sh), mimetype="text/html")
+    return Response(share_page.render_page(sh, label=f"《{sh['book']}》" if sh.get("book") else None,
+                                          page_title="读书问答分享", default_title="读书问答"),
+                    mimetype="text/html")
 
 
 def share_delete(token):
