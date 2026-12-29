@@ -255,6 +255,7 @@ _ensure_book_column()
 _ensure_user_id_column()      # 存量会话补 user_id=0（无归属）—— 2026-12-28
 _ensure_branch_column()       # 存量会话补 branch（当前分析分支）—— 2026-12-29
 users_mod.init_db()           # 用户表（两个应用共用一份）
+shares.init_db()              # 分享快照表（启动时建 —— 不然 user_id 列的迁移会漏掉）
 # 确保 admin 存在 —— 没设 ADMIN_PASSWORD 时随机生成并打印一次。
 # 必须在任何请求进来之前建好（effective_user() 靠它做 token 直通）。
 users_mod.ensure_admin()

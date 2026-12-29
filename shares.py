@@ -50,6 +50,14 @@ def init_db() -> None:
                 revoked     INTEGER NOT NULL DEFAULT 0
             )
         """)
+        # user_id = 谁创建的这份分享（2026-12-29 加「我的分享」时补的）。
+        # **必须记在快照上，不能靠 session_id 反查** —— 原会话删了/换主人了就查不到了。
+        # 0 = 无归属（存量分享）。
+        try:
+            c.execute("ALTER TABLE shares ADD COLUMN user_id INTEGER NOT NULL DEFAULT 0")
+        except sqlite3.OperationalError:
+            pass   # 列已存在
+        c.execute("CREATE INDEX IF NOT EXISTS idx_share_user ON shares(user_id)")
 
 
 def token_for(session_id: str, message_ids) -> str:
@@ -64,26 +72,34 @@ def token_for(session_id: str, message_ids) -> str:
 
 
 def create_or_revive(session_id: str, message_ids, title: str,
-                     payload: list, book: str = "") -> tuple[str, bool]:
-    """建分享或复活已撤销的同名分享。返回 (token, 是否新建)。"""
+                     payload: list, book: str = "",
+                     user_id: int = 0) -> tuple[str, bool]:
+    """建分享或复活已撤销的同名分享。返回 (token, 是否新建)。
+
+    user_id = 创建者。**复活时保留原创建者** —— 同一批轮次重新分享，
+    作者不变（否则 admin 分享别人的会话会把它过户到自己名下）。
+    """
     init_db()
     tok = token_for(session_id, message_ids)
     ids_csv = ",".join(str(i) for i in sorted(int(x) for x in message_ids))
     blob = json.dumps(payload, ensure_ascii=False)
     now = time.time()
     with _db() as c:
-        row = c.execute("SELECT revoked FROM shares WHERE token=?", (tok,)).fetchone()
+        row = c.execute("SELECT revoked, user_id FROM shares WHERE token=?",
+                        (tok,)).fetchone()
         if row:
             # 命中旧记录：权限位清零 + 刷新快照（内容理论不变，刷新无害且更保险）
+            # user_id 用**原值** —— 不因为重新分享就换主人。
+            owner = row["user_id"] if "user_id" in row.keys() else 0
             c.execute(
-                "UPDATE shares SET revoked=0, title=?, book=?, payload=?, message_ids=? WHERE token=?",
-                (title, book, blob, ids_csv, tok),
+                "UPDATE shares SET revoked=0, title=?, book=?, payload=?, message_ids=?, user_id=? WHERE token=?",
+                (title, book, blob, ids_csv, int(owner or 0), tok),
             )
             return tok, False
         c.execute(
-            "INSERT INTO shares (token, session_id, message_ids, title, book, payload, created_at, revoked)"
-            " VALUES (?,?,?,?,?,?,?,0)",
-            (tok, session_id, ids_csv, title, book, blob, now),
+            "INSERT INTO shares (token, session_id, message_ids, title, book, payload, created_at, revoked, user_id)"
+            " VALUES (?,?,?,?,?,?,?,0,?)",
+            (tok, session_id, ids_csv, title, book, blob, now, int(user_id or 0)),
         )
     return tok, True
 
@@ -108,12 +124,53 @@ def revoke(token: str) -> bool:
 
 
 def list_shares(limit: int = 100) -> list[dict]:
-    """已分享列表（不含 payload，省带宽）。"""
+    """所有分享（含已撤销），按时间倒序。不含 payload，省带宽。"""
     init_db()
     with _db() as c:
         rows = c.execute(
-            "SELECT token, session_id, message_ids, title, book, created_at, revoked"
+            "SELECT token, session_id, message_ids, title, book, created_at, revoked, user_id"
             " FROM shares ORDER BY created_at DESC LIMIT ?",
             (limit,),
         ).fetchall()
     return [dict(r) for r in rows]
+
+
+def list_by_user(user_id: int, limit: int = 100,
+                 include_revoked: bool = False) -> list[dict]:
+    """某个用户的分享（「我的分享」）。按时间倒序。
+
+    include_revoked=True → 已撤销的也列出来（用户想看看自己撤销过什么）。
+    不含 payload —— 列表页不需要正文。
+    """
+    init_db()
+    sql = ("SELECT token, session_id, message_ids, title, book, created_at, revoked, user_id"
+           " FROM shares WHERE user_id=?")
+    if not include_revoked:
+        sql += " AND revoked=0"
+    sql += " ORDER BY created_at DESC LIMIT ?"
+    with _db() as c:
+        rows = c.execute(sql, (int(user_id or 0), limit)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def list_public(limit: int = 100, offset: int = 0) -> list[dict]:
+    """广场：所有**未撤销**的分享，按时间倒序。
+
+    不含 payload —— 广场只列标题/作者/时间，点进去才看正文。
+    exclude_user_id：排除某人自己的（可选，用于"别人分享的"）。
+    """
+    init_db()
+    with _db() as c:
+        rows = c.execute(
+            "SELECT token, session_id, title, book, created_at, revoked, user_id"
+            " FROM shares WHERE revoked=0 ORDER BY created_at DESC LIMIT ? OFFSET ?",
+            (limit, int(offset or 0)),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def count_public() -> int:
+    """广场总条数（未撤销）。"""
+    init_db()
+    with _db() as c:
+        return c.execute("SELECT COUNT(*) FROM shares WHERE revoked=0").fetchone()[0]
