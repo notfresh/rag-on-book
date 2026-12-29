@@ -101,6 +101,17 @@ def _ensure_user_id_column():
         c.execute("CREATE INDEX IF NOT EXISTS idx_session_user ON sessions(user_id)")
 
 
+def _ensure_branch_column():
+    """老库补 branch 列（2026-12-29 加分支选择）。
+
+    存的是**当前分析分支**（gitchat 用）。空串 = 跟着仓库 HEAD 走。
+    """
+    with _db() as c:
+        cols = [r[1] for r in c.execute("PRAGMA table_info(sessions)")]
+        if "branch" not in cols:
+            c.execute("ALTER TABLE sessions ADD COLUMN branch TEXT DEFAULT ''")
+
+
 def get_or_create_session(sid: str | None, book: str | None = None,
                           user_id: int = 0) -> str:
     """有 sid 就拿，没有就新建。返回 sid。
@@ -129,6 +140,29 @@ def get_session_owner(sid: str) -> int | None:
     with _db() as c:
         row = c.execute("SELECT user_id FROM sessions WHERE id=?", (sid,)).fetchone()
     return row["user_id"] if row else None
+
+
+def get_session_branch(sid: str) -> str:
+    """会话当前分析的分支。空串 = 跟着仓库 HEAD 走。
+
+    会话不存在 → 空串（不报错，调用方自己决定怎么处理）。
+    """
+    with _db() as c:
+        row = c.execute("SELECT branch FROM sessions WHERE id=?", (sid,)).fetchone()
+    if not row:
+        return ""
+    return (row["branch"] or "") if "branch" in row.keys() else ""
+
+
+def set_session_branch(sid: str, branch: str) -> bool:
+    """改会话的当前分析分支。返回是否改成功（会话不存在 → False）。
+
+    branch 空串 = 回到「跟 HEAD 走」。
+    """
+    with _db() as c:
+        cur = c.execute("UPDATE sessions SET branch=?, updated_at=? WHERE id=?",
+                        (branch or "", time.time(), sid))
+        return cur.rowcount > 0
 
 
 def add_message(sid: str, role: str, content: str, hits: list | None = None, llm_ms: int = 0):
@@ -219,6 +253,7 @@ def delete_session(sid: str):
 init_db()
 _ensure_book_column()
 _ensure_user_id_column()      # 存量会话补 user_id=0（无归属）—— 2026-12-28
+_ensure_branch_column()       # 存量会话补 branch（当前分析分支）—— 2026-12-29
 users_mod.init_db()           # 用户表（两个应用共用一份）
 # 确保 admin 存在 —— 没设 ADMIN_PASSWORD 时随机生成并打印一次。
 # 必须在任何请求进来之前建好（effective_user() 靠它做 token 直通）。
