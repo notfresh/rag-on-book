@@ -25,9 +25,15 @@ from flask import Flask, request, jsonify, render_template_string, Response
 import books as books_mod
 import shares
 import share_page
+import users as users_mod
 from index import ENCODE_THREADS
 
 app = Flask(__name__)
+# 登录态的 cookie 签名密钥 + cookie 加固 —— 统一走 users.configure_app()，
+# 两个应用的 app 都调它，保证 secret_key 一致（A 系统登录了 B 系统也认）。
+users_mod.configure_app(app)
+if users_mod.secret_is_ephemeral():
+    print("[web] 警告：没设 SECRET_KEY，登录态重启即失效（多人用请务必设）")
 
 # ---------- SQLite 持久化 ----------
 # DB_PATH 可被环境变量覆盖 —— gitchat 项目复用本模块的会话层时，
@@ -52,6 +58,7 @@ def init_db():
                 id TEXT PRIMARY KEY,
                 title TEXT NOT NULL DEFAULT '新对话',
                 book TEXT,                    -- 会话绑定的书（多书支持，2026-11-18）
+                user_id INTEGER NOT NULL DEFAULT 0,  -- 归属用户；0 = 无归属（存量会话）
                 created_at REAL NOT NULL,
                 updated_at REAL NOT NULL
             );
@@ -78,8 +85,31 @@ def _ensure_book_column():
             c.execute("ALTER TABLE sessions ADD COLUMN book TEXT")
 
 
-def get_or_create_session(sid: str | None, book: str | None = None) -> str:
-    """有 sid 就拿，没有就新建。返回 sid。"""
+def _ensure_user_id_column():
+    """老库补 user_id 列（2026-12-28 加用户模块）。
+
+    存量会话全部是 0（无归属）—— 符合用户要求："没有用户的 session 都默认填 0"。
+    admin 能延续这些会话。
+
+    顺序很重要：**必须先补列，再建索引** —— 老库没有 user_id 列时
+    建索引会报 "no such column"。
+    """
+    with _db() as c:
+        cols = [r[1] for r in c.execute("PRAGMA table_info(sessions)")]
+        if "user_id" not in cols:
+            c.execute("ALTER TABLE sessions ADD COLUMN user_id INTEGER NOT NULL DEFAULT 0")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_session_user ON sessions(user_id)")
+
+
+def get_or_create_session(sid: str | None, book: str | None = None,
+                          user_id: int = 0) -> str:
+    """有 sid 就拿，没有就新建。返回 sid。
+
+    user_id：新建会话的归属。**只在新建时用** —— 已存在的会话不改归属
+    （admin 延续别人的会话时不该把会话过户到自己名下）。
+
+    存量会话（没有 user_id 列之前建的）user_id=0 = 无归属。
+    """
     if sid:
         with _db() as c:
             row = c.execute("SELECT id FROM sessions WHERE id=?", (sid,)).fetchone()
@@ -89,9 +119,16 @@ def get_or_create_session(sid: str | None, book: str | None = None) -> str:
     new_sid = str(uuid.uuid4())
     now = time.time()
     with _db() as c:
-        c.execute("INSERT INTO sessions(id, title, book, created_at, updated_at) VALUES(?,?,?,?,?)",
-                  (new_sid, "新对话", book, now, now))
+        c.execute("INSERT INTO sessions(id, title, book, user_id, created_at, updated_at) VALUES(?,?,?,?,?,?)",
+                  (new_sid, "新对话", book, int(user_id or 0), now, now))
     return new_sid
+
+
+def get_session_owner(sid: str) -> int | None:
+    """会话归属的 user_id。会话不存在 → None。"""
+    with _db() as c:
+        row = c.execute("SELECT user_id FROM sessions WHERE id=?", (sid,)).fetchone()
+    return row["user_id"] if row else None
 
 
 def add_message(sid: str, role: str, content: str, hits: list | None = None, llm_ms: int = 0):
@@ -122,20 +159,43 @@ def get_messages(sid: str) -> list[dict]:
     return out
 
 
-def list_sessions(limit: int = 50) -> list[dict]:
-    """按 updated_at 倒序。"""
+def list_sessions(limit: int = 50, user=None) -> list[dict]:
+    """按 updated_at 倒序。**按当前用户过滤**。
+
+    - admin：全部会话（要能删别人的，就得能*找到*它们的）
+    - 普通用户：只有自己的
+    - 未登录：空列表
+
+    每条带上 owner_id 和 owner_label，前端画归属徽章。
+    """
+    uid = (user or {}).get("id")
+    is_admin = bool((user or {}).get("is_admin"))
     with _db() as c:
-        rows = c.execute(
-            """SELECT s.id, s.title, s.book, s.created_at, s.updated_at,
-                      (SELECT content FROM messages WHERE session_id=s.id AND role='user' ORDER BY id LIMIT 1) AS first_q,
-                      (SELECT COUNT(*) FROM messages WHERE session_id=s.id) AS msg_count
-               FROM sessions s ORDER BY s.updated_at DESC LIMIT ?""",
-            (limit,),
-        ).fetchall()
+        if not user:
+            return []
+        if is_admin:
+            rows = c.execute(
+                """SELECT s.id, s.title, s.book, s.user_id, s.created_at, s.updated_at,
+                          (SELECT content FROM messages WHERE session_id=s.id AND role='user' ORDER BY id LIMIT 1) AS first_q,
+                          (SELECT COUNT(*) FROM messages WHERE session_id=s.id) AS msg_count
+                   FROM sessions s ORDER BY s.updated_at DESC LIMIT ?""",
+                (limit,),
+            ).fetchall()
+        else:
+            rows = c.execute(
+                """SELECT s.id, s.title, s.book, s.user_id, s.created_at, s.updated_at,
+                          (SELECT content FROM messages WHERE session_id=s.id AND role='user' ORDER BY id LIMIT 1) AS first_q,
+                          (SELECT COUNT(*) FROM messages WHERE session_id=s.id) AS msg_count
+                   FROM sessions s WHERE s.user_id=? ORDER BY s.updated_at DESC LIMIT ?""",
+                (uid, limit),
+            ).fetchall()
+    users = users_mod.list_users()
     return [{
         "id": r["id"],
         "title": r["title"],
         "book": r["book"] or "",
+        "user_id": r["user_id"] or 0,
+        "owner_label": users_mod.owner_label(r["user_id"] or 0, users),
         "created_at": r["created_at"],
         "updated_at": r["updated_at"],
         "first_q": r["first_q"] or "",
@@ -158,6 +218,11 @@ def delete_session(sid: str):
 # 初始化表（启动时）
 init_db()
 _ensure_book_column()
+_ensure_user_id_column()      # 存量会话补 user_id=0（无归属）—— 2026-12-28
+users_mod.init_db()           # 用户表（两个应用共用一份）
+# 确保 admin 存在 —— 没设 ADMIN_PASSWORD 时随机生成并打印一次。
+# 必须在任何请求进来之前建好（effective_user() 靠它做 token 直通）。
+users_mod.ensure_admin()
 
 
 # ---------- 全局模型客户端（进程复用） ----------
@@ -415,20 +480,34 @@ def auto_title_if_new(sid: str, query: str):
 
 @app.route("/api/sessions", methods=["GET"])
 def api_sessions_list():
-    """会话列表（按 updated_at 倒序）。"""
-    return jsonify({"sessions": list_sessions()})
+    """会话列表（按 updated_at 倒序，按当前用户过滤）。"""
+    user = users_mod.effective_user()
+    if not user:
+        return jsonify({"error": "请先登录"}), 401
+    return jsonify({"sessions": list_sessions(user=user), "user": user})
 
 
 @app.route("/api/sessions", methods=["POST"])
 def api_sessions_create():
-    """新建空会话（不立即提问）。"""
+    """新建空会话（不立即提问）。归属 = 当前用户。"""
+    user = users_mod.effective_user()
+    if not user:
+        return jsonify({"error": "请先登录"}), 401
     data = _parse_json_body()
-    sid = get_or_create_session(None, book=data.get("book") or None)
+    sid = get_or_create_session(None, book=data.get("book") or None, user_id=user["id"])
     return jsonify({"session_id": sid})
 
 
 @app.route("/api/sessions/<sid>/rename", methods=["POST"])
 def api_sessions_rename(sid):
+    user = users_mod.effective_user()
+    if not user:
+        return jsonify({"error": "请先登录"}), 401
+    owner = get_session_owner(sid)
+    if owner is None:
+        return jsonify({"error": "会话不存在"}), 404
+    if not users_mod.can_see_session(user, owner):
+        return jsonify({"error": "没有权限改这个会话"}), 403
     data = _parse_json_body()
     rename_session(sid, data.get("title", ""))
     return jsonify({"ok": True})
@@ -436,6 +515,14 @@ def api_sessions_rename(sid):
 
 @app.route("/api/sessions/<sid>", methods=["DELETE"])
 def api_sessions_delete(sid):
+    user = users_mod.effective_user()
+    if not user:
+        return jsonify({"error": "请先登录"}), 401
+    owner = get_session_owner(sid)
+    if owner is None:
+        return jsonify({"error": "会话不存在"}), 404
+    if not users_mod.can_delete_session(user, owner):
+        return jsonify({"error": "没有权限删这个会话"}), 403
     delete_session(sid)
     return jsonify({"ok": True})
 
@@ -446,7 +533,17 @@ def api_session(sid):
 
     title 必须返回 —— 前端切换/刷新会话时靠它显示会话名，
     漏了会导致"重命名后刷新就没了"。
+
+    归属校验：只有本人和 admin 能读。
     """
+    user = users_mod.effective_user()
+    if not user:
+        return jsonify({"error": "请先登录"}), 401
+    owner = get_session_owner(sid)
+    if owner is None:
+        return jsonify({"error": "会话不存在"}), 404
+    if not users_mod.can_see_session(user, owner):
+        return jsonify({"error": "没有权限看这个会话"}), 403
     with _db() as c:
         row = c.execute("SELECT title, book FROM sessions WHERE id=?", (sid,)).fetchone()
     return jsonify({
@@ -454,7 +551,94 @@ def api_session(sid):
         "messages": get_messages(sid),
         "title": (row["title"] if row else "") or "新对话",
         "book": (row["book"] if row else "") or "",
+        "user_id": owner,
+        "owner_label": users_mod.owner_label(owner, users_mod.list_users()),
     })
+
+
+# ---------- 登录 / 用户 ----------
+
+@app.route("/api/login", methods=["POST"])
+def api_login():
+    """POST /api/login {username, password} → {user}
+
+    登录态写在 signed cookie 里（Flask session）。
+    """
+    data = _parse_json_body()
+    username = (data.get("username") or "").strip()
+    password = data.get("password") or ""
+    user = users_mod.authenticate(username, password)
+    if not user:
+        # 不区分"用户不存在"和"密码错" —— 区分了能被用来枚举用户名
+        return jsonify({"error": "用户名或密码不对"}), 401
+    users_mod.login(user)
+    return jsonify({"ok": True, "user": user})
+
+
+@app.route("/api/logout", methods=["POST"])
+def api_logout():
+    """POST /api/logout → 清登录态。"""
+    users_mod.logout()
+    return jsonify({"ok": True})
+
+
+@app.route("/api/me")
+def api_me():
+    """GET /api/me → 当前用户（没登录 → {user: null}）。
+
+    前端启动时先问这个 —— 没登录就跳登录页，别等第一次 API 报 401。
+    """
+    user = users_mod.effective_user()
+    return jsonify({"user": user})
+
+
+@app.route("/api/users", methods=["GET"])
+def api_users_list():
+    """GET /api/users → 用户列表（只有 admin 能看）。"""
+    user = users_mod.effective_user()
+    if not users_mod.is_admin(user):
+        return jsonify({"error": "只有 admin 能看用户列表"}), 403
+    return jsonify({"users": users_mod.list_users()})
+
+
+@app.route("/api/users", methods=["POST"])
+def api_users_create():
+    """POST /api/users {username, password} → 建用户（只有 admin 能建）。"""
+    user = users_mod.effective_user()
+    if not users_mod.is_admin(user):
+        return jsonify({"error": "只有 admin 能建用户"}), 403
+    data = _parse_json_body()
+    try:
+        u = users_mod.create_user(
+            (data.get("username") or "").strip(),
+            data.get("password") or "",
+            is_admin=bool(data.get("is_admin")),
+        )
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    return jsonify({"ok": True, "user": u})
+
+
+@app.route("/api/users/<int:uid>", methods=["DELETE"])
+def api_users_delete(uid):
+    """DELETE /api/users/<uid> → 删用户（只有 admin 能删，不能删自己）。
+
+    **不删他的会话** —— 会话保留（user_id 还在），列表里显示为「已注销用户」。
+    """
+    user = users_mod.effective_user()
+    if not users_mod.is_admin(user):
+        return jsonify({"error": "只有 admin 能删用户"}), 403
+    if uid == user["id"]:
+        return jsonify({"error": "不能删自己"}), 400
+    ok = users_mod.delete_user(uid)
+    return jsonify({"ok": True}) if ok else (jsonify({"error": "用户不存在"}), 404)
+
+
+# 分享：server.py 也挂了一份（同一个函数体，两边行为一致）。
+# 这里再挂一份是为了让 web.py 的 app 自成一体（能单测、不用起 server.py）。
+@app.route("/api/share", methods=["POST"])
+def share_create_route():
+    return share_create()
 
 
 # ---------- 分享快照（只读副本，独立于原会话） ----------
@@ -539,12 +723,24 @@ def share_create():
 
     快照在**创建时**就把内容和引用整段拷进 shares.db，
     之后原会话删了、改了都不影响分享页。
+
+    归属校验：只有会话主人和 admin 能分享。
     """
     d = request.get_json(silent=True) or {}
     sid = (d.get("session_id") or "").strip()
     ids = d.get("message_ids") or []
     if not sid or not ids:
         return jsonify({"error": "session_id 和 message_ids 必填"}), 400
+
+    # 分享别人的会话 = 泄露。校验归属。
+    user = users_mod.effective_user()
+    if not user:
+        return jsonify({"error": "请先登录"}), 401
+    owner = get_session_owner(sid)
+    if owner is None:
+        return jsonify({"error": "会话不存在"}), 404
+    if not users_mod.can_see_session(user, owner):
+        return jsonify({"error": "没有权限分享这个会话"}), 403
 
     try:
         meta, payload = collect_share_snapshot(sid, ids, label_resolver=_book_label,
@@ -572,7 +768,21 @@ def share_view(token):
 
 
 def share_delete(token):
-    """DELETE /api/share/<token> → 撤销（快照数据保留，只有权限位翻转）。"""
+    """DELETE /api/share/<token> → 撤销（快照数据保留，只有权限位翻转）。
+
+    归属校验：只有分享的会话主人和 admin 能撤销。
+    （没这个校验的话，任何登录用户都能撤销别人的分享 —— 分享页虽然免登录，
+      但**撤销**不是公开操作。）
+    """
+    sh = shares.get(token)
+    if not sh:
+        return jsonify({"error": "分享不存在或已撤销"}), 404
+    user = users_mod.effective_user()
+    if not user:
+        return jsonify({"error": "请先登录"}), 401
+    owner = get_session_owner(sh["session_id"])
+    if owner is not None and not users_mod.can_delete_session(user, owner):
+        return jsonify({"error": "没有权限撤销这个分享"}), 403
     ok = shares.revoke(token)
     return jsonify({"ok": True}) if ok else (jsonify({"error": "分享不存在或已撤销"}), 404)
 
@@ -631,6 +841,62 @@ INDEX_HTML = r"""<!doctype html>
   html,body { height:100%; }
   body { margin:0; background:var(--bg); color:var(--fg); font-family:var(--font);
          font-size:14px; line-height:1.6; overflow:hidden; }
+
+  /* ---------- 登录页 ---------- */
+  /* 没登录时盖住整个应用。hidden 属性控制显隐（不能用 display:none 之外的方式，
+     因为 [hidden] 的默认样式可能被覆盖）。 */
+  .login-page { position:fixed; inset:0; z-index:999; background:var(--bg);
+                display:flex; align-items:center; justify-content:center; }
+  .login-page[hidden] { display:none; }
+  .login-card { width:min(340px, 88vw); background:var(--surface); border:1px solid var(--line);
+                border-radius:var(--radius); padding:28px 26px 24px; text-align:center;
+                box-shadow:0 20px 60px rgba(0,0,0,.5); }
+  .login-mark { width:44px; height:44px; margin:0 auto 12px; border-radius:11px;
+                background:var(--accent-soft); border:1px solid var(--accent-line);
+                color:var(--accent); font-weight:700; font-size:20px; line-height:44px; }
+  .login-title { font-size:17px; font-weight:600; }
+  .login-sub { color:var(--fg-faint); font-size:12.5px; margin:4px 0 20px; }
+  .login-card input { width:100%; margin-bottom:10px; padding:10px 12px; font-size:14px;
+                      background:var(--surface-2); color:var(--fg);
+                      border:1px solid var(--line); border-radius:var(--radius-sm);
+                      outline:none; font-family:var(--font); }
+  .login-card input:focus { border-color:var(--accent-line); }
+  .login-err { color:var(--danger); font-size:12.5px; min-height:17px; margin-bottom:6px; }
+  .login-btn { width:100%; padding:10px; font-size:14px; font-weight:600; cursor:pointer;
+               background:var(--accent); color:#1a1408; border:none;
+               border-radius:var(--radius-sm); font-family:var(--font); }
+  .login-btn:hover { filter:brightness(1.08); }
+
+  /* ---------- 账号菜单 ---------- */
+  .user-menu { position:relative; }
+  .user-btn { display:flex; align-items:center; gap:5px; padding:5px 10px; cursor:pointer;
+              background:var(--surface-2); color:var(--fg-dim); font-size:12.5px;
+              border:1px solid var(--line); border-radius:var(--radius-sm);
+              font-family:var(--font); max-width:130px; }
+  .user-btn:hover { color:var(--fg); border-color:var(--accent-line); }
+  .user-btn span:first-child { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .user-btn .caret { color:var(--fg-faint); font-size:10px; }
+  .user-drop { position:absolute; right:0; top:calc(100% + 6px); min-width:150px; z-index:60;
+               background:var(--elevated); border:1px solid var(--line);
+               border-radius:var(--radius-sm); box-shadow:0 12px 32px rgba(0,0,0,.45);
+               overflow:hidden; }
+  .user-drop[hidden] { display:none; }
+  .ud-row { padding:9px 12px; color:var(--fg-faint); font-size:11.5px;
+            border-bottom:1px solid var(--line-soft); }
+  .ud-item { display:block; width:100%; text-align:left; padding:9px 12px; cursor:pointer;
+             background:none; border:none; color:var(--fg-dim); font-size:13px;
+             font-family:var(--font); }
+  .ud-item:hover { background:var(--surface); color:var(--fg); }
+
+  /* ---------- 会话归属徽章（只在 admin 视角出现） ---------- */
+  .owner-badge { display:inline-block; margin-left:6px; padding:1px 6px; font-size:10.5px;
+                 line-height:1.5; border-radius:4px; vertical-align:middle;
+                 background:var(--surface-2); color:var(--fg-faint);
+                 border:1px solid var(--line); font-weight:400; }
+  .owner-badge.legacy { color:var(--accent); border-color:var(--accent-line);
+                        background:var(--accent-soft); }
+  .sess-item .title-row { display:flex; align-items:center; min-width:0; }
+  .sess-item .title-row > div:first-child, .sess-item .title-row { min-width:0; }
 
   /* ---------- 布局骨架 ---------- */
   /* 三列固定：sidebar | toc | main。用 grid-column 显式指定，
@@ -967,6 +1233,19 @@ INDEX_HTML = r"""<!doctype html>
 </head>
 <body>
 
+<!-- ===== 登录页（没登录时盖住整个应用） ===== -->
+<div class="login-page" id="loginPage" hidden>
+  <form class="login-card" id="loginForm" onsubmit="return doLogin(event)">
+    <div class="login-mark">R</div>
+    <div class="login-title">RAG on Book</div>
+    <div class="login-sub">读书问答 · 登录后使用</div>
+    <input type="text" id="loginUser" placeholder="用户名" autocomplete="username" autofocus>
+    <input type="password" id="loginPass" placeholder="密码" autocomplete="current-password">
+    <div class="login-err" id="loginErr"></div>
+    <button type="submit" class="login-btn">登录</button>
+  </form>
+</div>
+
 <div class="app" id="app">
   <aside class="sidebar" id="sidebar">
     <div class="brand">
@@ -999,6 +1278,16 @@ INDEX_HTML = r"""<!doctype html>
       <button class="toc-toggle" id="tocBtn" onclick="toggleToc()">目录</button>
       <span class="spacer"></span>
       <span class="sess-title" id="sessTitle" title="点击重命名">新对话</span>
+      <div class="user-menu">
+        <button class="user-btn" id="userBtn" onclick="toggleUserMenu(event)" title="账号">
+          <span id="userName">—</span><span class="caret">▾</span>
+        </button>
+        <div class="user-drop" id="userDrop" hidden>
+          <div class="ud-row" id="udRole"></div>
+          <button class="ud-item" id="udManage" onclick="manageUsers()">管理用户</button>
+          <button class="ud-item" onclick="doLogout()">退出登录</button>
+        </div>
+      </div>
     </div>
     <div class="chat" id="msgs"></div>
     <div class="composer">
@@ -1046,6 +1335,9 @@ function escape(s) {
 // ===== 全局状态 =====
 let SID = localStorage.getItem('ragbook_sid') || null;
 let BOOKS = [];
+// 当前登录用户 + 是否 admin（启动时从 /api/me 拿）
+let ME = {id:0, username:'', is_admin:false};
+let IS_ADMIN = false;
 // 当前书：URL 的 ?book= 优先（分享/收藏能直接定位），其次 localStorage，最后取第一本
 const URL_BOOK = new URLSearchParams(location.search).get('book');
 let BOOK = URL_BOOK || localStorage.getItem('ragbook_book') || null;
@@ -1245,9 +1537,12 @@ async function loadSessions() {
     const preview = s.first_q ? s.first_q.slice(0, 30) : '空对话';
     const ago = relTime(s.updated_at);
     const bookTag = s.book ? (BOOKS.find(b=>b.id===s.book)?.title || s.book) : '';
+    // 归属徽章：只有 admin 能看到别人的会话，所以只在 admin 视角显示
+    const ownerTag = IS_ADMIN && s.user_id !== ME.id
+      ? `<span class="owner-badge${s.user_id===0?' legacy':''}">${escape(s.owner_label||'未归属')}</span>` : '';
     div.innerHTML = `
       <div class="title">
-        <div>${escape(s.title)}</div>
+        <div class="title-row">${escape(s.title)}${ownerTag}</div>
         <div class="meta">${escape(bookTag ? bookTag + ' · ' : '')}${escape(preview)} · ${ago}</div>
       </div>
       <div class="actions">
@@ -1855,6 +2150,21 @@ function closeMobile() {
 }
 
 (async () => {
+  // ===== 登录门禁 =====
+  // 没登录 → 显示登录页，不加载任何数据（后端也会 401，双保险）
+  const me = await fetch(BASE+'api/me').then(r=>r.json()).catch(()=>({user:null}));
+  if (!me.user) {
+    document.getElementById('loginPage').hidden = false;
+    document.getElementById('app').style.display = 'none';
+    document.getElementById('loginUser').focus();
+    return;
+  }
+  ME = me.user;
+  IS_ADMIN = !!ME.is_admin;
+  document.getElementById('userName').textContent = ME.username;
+  document.getElementById('udRole').textContent = IS_ADMIN ? '管理员' : '普通用户';
+  document.getElementById('udManage').hidden = !IS_ADMIN;
+
   // 恢复上次的桌面目录折叠状态，并跟随断点变化刷新按钮点亮态
   if (localStorage.getItem('ragbook_toc_collapsed') === '1') {
     document.getElementById('app').classList.add('toc-collapsed');
@@ -1871,6 +2181,61 @@ function closeMobile() {
     renderEmpty();
   }
 })();
+
+// ===== 登录 / 账号 =====
+
+async function doLogin(e) {
+  if (e) e.preventDefault();
+  const u = document.getElementById('loginUser').value.trim();
+  const p = document.getElementById('loginPass').value;
+  const err = document.getElementById('loginErr');
+  err.textContent = '';
+  if (!u || !p) { err.textContent = '用户名和密码都要填'; return false; }
+  const r = await fetch(BASE+'api/login', {
+    method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({username:u, password:p}),
+  });
+  const d = await r.json().catch(()=>({}));
+  if (!r.ok) { err.textContent = d.error || '登录失败'; return false; }
+  // 登录成功 → 重载整页（走正常启动流程）
+  location.reload();
+  return false;
+}
+
+async function doLogout() {
+  await fetch(BASE+'api/logout', {method:'POST'});
+  location.reload();
+}
+
+function toggleUserMenu(e) {
+  if (e) e.stopPropagation();
+  const d = document.getElementById('userDrop');
+  d.hidden = !d.hidden;
+}
+document.addEventListener('click', e => {
+  if (!e.target.closest('.user-menu')) document.getElementById('userDrop').hidden = true;
+});
+
+// admin 才有 —— 弹个简单的用户管理框
+async function manageUsers() {
+  document.getElementById('userDrop').hidden = true;
+  const r = await fetch(BASE+'api/users');
+  const d = await r.json().catch(()=>({}));
+  if (!r.ok) { alert(d.error || '只有 admin 能管理用户'); return; }
+  const rows = (d.users||[]).map(u =>
+    `${u.id}. ${u.username}${u.is_admin?' [admin]':''}`).join('\n');
+  const name = prompt('新建用户（格式：用户名 密码 [admin]）\n\n现有用户：\n' + rows + '\n\n输入要新建的用户：');
+  if (!name) return;
+  const parts = name.trim().split(/\s+/);
+  if (parts.length < 2) { alert('格式：用户名 密码 [admin]'); return; }
+  const cr = await fetch(BASE+'api/users', {
+    method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({username:parts[0], password:parts[1], is_admin:(parts[2]==='admin')}),
+  });
+  const cd = await cr.json().catch(()=>({}));
+  if (!cr.ok) { alert(cd.error || '创建失败'); return; }
+  alert('已创建用户: ' + parts[0]);
+}
 </script>
 </body>
 </html>

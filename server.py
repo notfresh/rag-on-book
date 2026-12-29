@@ -114,6 +114,57 @@ def _system_prompt(book_id: str) -> str:
 # ---------- Flask 应用（API 契约兼容 web.py） ----------
 
 app = Flask(__name__)
+# 登录态：secret_key + cookie 加固。**必须调** —— 没配的话 flask.session
+# 不可用，登录接口直接 500。走 users.configure_app() 是为了跟 gitchat
+# 的 app 用同一份 secret_key（A 系统登录了 B 系统也认）。
+web_mod.users_mod.configure_app(app)
+if web_mod.users_mod.secret_is_ephemeral():
+    print("[ragbook] 警告：没设 SECRET_KEY，登录态重启即失效（多人用请务必设）")
+
+
+# ---------- 主 token（admin 免登录通道） ----------
+# rag-on-book 原来**完全没有鉴权**（2026-12-28 之前公网裸奔）。
+# 现在保留一个主 token：带对 token 的请求当成 admin —— 这样你自己
+# 还是一键进，不用每次登录。token 从环境变量读，代码里不写死。
+RAGBOOK_TOKEN = os.environ.get("RAGBOOK_TOKEN", "")
+
+
+def _check_token() -> bool:
+    """校验主 token：header X-Ragbook-Token 或 query ?token=。"""
+    supplied = (request.headers.get("X-Ragbook-Token")
+                or request.headers.get("X-GitChat-Token")
+                or request.args.get("token")
+                or "").strip()
+    return bool(supplied) and supplied == RAGBOOK_TOKEN
+
+
+# 注册给 users 层 —— 带对 token 的请求一律当 admin。
+web_mod.users_mod.set_token_checker(_check_token)
+
+
+@app.before_request
+def _guard():
+    """除静态页、健康检查、分享页、登录接口外，全部要登录态或主 token。
+
+    **例外：/s/<token> 分享页免鉴权** —— 链接本身就是凭证。
+    """
+    path = request.path
+    if path in ("/healthz", "/favicon.ico"):
+        return None
+    if path.startswith("/s/"):
+        return None
+    if path in ("/api/login", "/api/logout", "/api/me", "/api/users"):
+        return None
+    # **HTML 壳免鉴权** —— 前端要拿到页面才能显示登录框。
+    # 页面本身没有数据（数据全在 /api/*，那些照样要登录）。
+    # 判断方式：路径不是 /api/* 开头 → 当成页面/静态资源，放行。
+    if not path.startswith("/api/"):
+        return None
+    if _check_token():
+        return None
+    if web_mod.users_mod.effective_user():
+        return None
+    return jsonify({"error": "需要登录（POST /api/login）或 token"}), 401
 
 
 @app.route("/")
@@ -157,6 +208,40 @@ def api_sessions_rename(sid):
 @app.route("/api/session/<sid>")
 def api_session(sid):
     return web_mod.api_session(sid)
+
+
+# ---- 登录 / 用户（逻辑全在 web.py，这里只挂路由）----
+# 登录态是 Flask signed cookie，两个应用各自有 app 实例，
+# 但用同一份 SECRET_KEY + 同一份 users.db → 一个系统登录，另一个也认。
+
+@app.route("/api/login", methods=["POST"])
+def api_login():
+    return web_mod.api_login()
+
+
+@app.route("/api/logout", methods=["POST"])
+def api_logout():
+    return web_mod.api_logout()
+
+
+@app.route("/api/me")
+def api_me():
+    return web_mod.api_me()
+
+
+@app.route("/api/users", methods=["GET"])
+def api_users_list():
+    return web_mod.api_users_list()
+
+
+@app.route("/api/users", methods=["POST"])
+def api_users_create():
+    return web_mod.api_users_create()
+
+
+@app.route("/api/users/<int:uid>", methods=["DELETE"])
+def api_users_delete(uid):
+    return web_mod.api_users_delete(uid)
 
 
 @app.route("/api/chapter/<book_id>/<path:rel>")
@@ -235,12 +320,23 @@ def api_ask():
     if not query:
         return jsonify({"error": "query 不能为空"}), 400
 
+    # 登录校验 + 会话归属校验（2026-12-28 加用户模块）
+    user = web_mod.users_mod.effective_user()
+    if not user:
+        return jsonify({"error": "请先登录"}), 401
+    if sid_in:
+        owner = web_mod.get_session_owner(sid_in)
+        if owner is None:
+            return jsonify({"error": "会话不存在"}), 404
+        if not web_mod.users_mod.can_continue_session(user, owner):
+            return jsonify({"error": "没有权限继续这个会话"}), 403
+
     book = web_mod._resolve_book(book_id)
     if book is None:
         return jsonify({"error": "没有可用的书（先跑 parse.py + index.py）"}), 503
     book_id = book["id"]
 
-    sid = web_mod.get_or_create_session(sid_in, book=book_id)
+    sid = web_mod.get_or_create_session(sid_in, book=book_id, user_id=user["id"])
 
     # 当前数据源 = 请求指定的书（switch_book 可在会话中途改）
     ragbook_tools.set_current_book(book_id)
