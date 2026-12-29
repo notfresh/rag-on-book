@@ -867,6 +867,47 @@ INDEX_HTML = r"""<!doctype html>
                border-radius:var(--radius-sm); font-family:var(--font); }
   .login-btn:hover { filter:brightness(1.08); }
 
+  /* ---------- 用户管理弹窗 ---------- */
+  .um-modal { position:fixed; inset:0; z-index:1000; background:rgba(0,0,0,.55);
+              display:flex; align-items:center; justify-content:center; padding:16px; }
+  .um-modal[hidden] { display:none; }
+  .um-card { width:min(400px,92vw); max-height:88vh; overflow:auto; background:var(--surface);
+             border:1px solid var(--line); border-radius:var(--radius);
+             padding:18px 20px 20px; box-shadow:0 20px 60px rgba(0,0,0,.5); }
+  .um-head { display:flex; align-items:center; margin-bottom:12px; }
+  .um-title { font-size:15px; font-weight:600; }
+  .um-head .spacer { flex:1; }
+  .um-x { background:none; border:none; color:var(--fg-faint); font-size:16px; cursor:pointer;
+          padding:2px 6px; border-radius:5px; font-family:var(--font); }
+  .um-x:hover { background:var(--surface-2); color:var(--fg); }
+  .um-list { border:1px solid var(--line-soft); border-radius:var(--radius-sm);
+             max-height:220px; overflow:auto; margin-bottom:16px; }
+  .um-row { display:flex; align-items:center; gap:8px; padding:9px 12px;
+            border-bottom:1px solid var(--line-soft); font-size:13px; }
+  .um-row:last-child { border-bottom:none; }
+  .um-name { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .um-tag { display:inline-block; padding:0 5px; font-size:10.5px; line-height:1.6;
+            border-radius:4px; background:var(--accent-soft); color:var(--accent);
+            border:1px solid var(--accent-line); }
+  .um-self { color:var(--fg-faint); font-size:11.5px; }
+  .um-btn { padding:3px 10px; font-size:12px; cursor:pointer; border-radius:5px;
+            background:none; border:1px solid var(--line); color:var(--fg-dim);
+            font-family:var(--font); }
+  .um-btn:hover:not(:disabled) { border-color:var(--danger); color:var(--danger); }
+  .um-btn:disabled { opacity:.4; cursor:not-allowed; }
+  .um-empty { padding:14px 12px; color:var(--fg-faint); font-size:12.5px; text-align:center; }
+  .um-form { border-top:1px solid var(--line-soft); padding-top:14px; }
+  .um-sub { font-size:12.5px; color:var(--fg-dim); margin-bottom:9px; }
+  .um-form input[type=text], .um-form input[type=password] {
+      width:100%; margin-bottom:9px; padding:9px 11px; font-size:14px;
+      background:var(--surface-2); color:var(--fg); border:1px solid var(--line);
+      border-radius:var(--radius-sm); outline:none; font-family:var(--font); }
+  .um-form input[type=text]:focus, .um-form input[type=password]:focus {
+      border-color:var(--accent-line); }
+  .um-check { display:flex; align-items:center; gap:6px; font-size:12.5px;
+              color:var(--fg-dim); margin-bottom:10px; cursor:pointer; }
+  .um-check input { width:auto; margin:0; }
+
   /* ---------- 账号菜单 ---------- */
   .user-menu { position:relative; }
   .user-btn { display:flex; align-items:center; gap:5px; padding:5px 10px; cursor:pointer;
@@ -887,6 +928,10 @@ INDEX_HTML = r"""<!doctype html>
              background:none; border:none; color:var(--fg-dim); font-size:13px;
              font-family:var(--font); }
   .ud-item:hover { background:var(--surface); color:var(--fg); }
+  /* 必须显式写 —— 上面 .ud-item{display:block} 的作者样式优先级高于 UA 的
+     [hidden]{display:none}，不写这条 hidden 属性形同虚设，
+     普通用户也能看到「管理用户」按钮（点了只会弹"只有 admin 能管理用户"）。 */
+  .ud-item[hidden] { display:none; }
 
   /* ---------- 会话归属徽章（只在 admin 视角出现） ---------- */
   .owner-badge { display:inline-block; margin-left:6px; padding:1px 6px; font-size:10.5px;
@@ -1246,6 +1291,26 @@ INDEX_HTML = r"""<!doctype html>
   </form>
 </div>
 
+<!-- ===== 用户管理弹窗（admin） ===== -->
+<div class="um-modal" id="userModal" hidden>
+  <div class="um-card">
+    <div class="um-head">
+      <span class="um-title">用户管理</span>
+      <span class="spacer"></span>
+      <button class="um-x" onclick="closeUserModal()" aria-label="关闭">✕</button>
+    </div>
+    <div class="um-list" id="umList"></div>
+    <div class="um-form">
+      <div class="um-sub">新建用户</div>
+      <input type="text" id="umUser" placeholder="用户名" autocomplete="off">
+      <input type="password" id="umPass" placeholder="密码" autocomplete="new-password">
+      <label class="um-check"><input type="checkbox" id="umAdmin"> 管理员权限</label>
+      <div class="login-err" id="umErr"></div>
+      <button class="login-btn" onclick="createUser()">创建</button>
+    </div>
+  </div>
+</div>
+
 <div class="app" id="app">
   <aside class="sidebar" id="sidebar">
     <div class="brand">
@@ -1337,6 +1402,7 @@ let SID = localStorage.getItem('ragbook_sid') || null;
 let BOOKS = [];
 // 当前登录用户 + 是否 admin（启动时从 /api/me 拿）
 let ME = {id:0, username:'', is_admin:false};
+let UM_USERS = {};
 let IS_ADMIN = false;
 // 当前书：URL 的 ?book= 优先（分享/收藏能直接定位），其次 localStorage，最后取第一本
 const URL_BOOK = new URLSearchParams(location.search).get('book');
@@ -2216,25 +2282,74 @@ document.addEventListener('click', e => {
   if (!e.target.closest('.user-menu')) document.getElementById('userDrop').hidden = true;
 });
 
-// admin 才有 —— 弹个简单的用户管理框
+// admin 才有 —— 用户管理弹窗（列出 / 新建 / 删除）
 async function manageUsers() {
   document.getElementById('userDrop').hidden = true;
   const r = await fetch(BASE+'api/users');
   const d = await r.json().catch(()=>({}));
   if (!r.ok) { alert(d.error || '只有 admin 能管理用户'); return; }
-  const rows = (d.users||[]).map(u =>
-    `${u.id}. ${u.username}${u.is_admin?' [admin]':''}`).join('\n');
-  const name = prompt('新建用户（格式：用户名 密码 [admin]）\n\n现有用户：\n' + rows + '\n\n输入要新建的用户：');
-  if (!name) return;
-  const parts = name.trim().split(/\s+/);
-  if (parts.length < 2) { alert('格式：用户名 密码 [admin]'); return; }
+  openUserModal(d.users||[]);
+}
+
+function openUserModal(users) {
+  const box = document.getElementById('userModal');
+  const list = document.getElementById('umList');
+  const me = ME ? ME.id : 0;
+
+  // 用户名单独存一份 —— onclick 里只传 uid，用户名从 UM_USERS 取。
+  // （用户名允许包含引号等字符，塞进 inline onclick 会被注入。）
+  UM_USERS = {};
+  users.forEach(u => { UM_USERS[u.id] = u.username; });
+
+  list.innerHTML = users.map(u => {
+    const self = u.id === me;
+    return `<div class="um-row">
+      <span class="um-name">${escape(u.username)}${u.is_admin?' <span class="um-tag">admin</span>':''}</span>
+      ${self?'<span class="um-self">（我）</span>':''}
+      <span class="um-act">
+        <button class="um-btn" ${self?'disabled':''}
+          onclick="deleteUser(${u.id})">删除</button>
+      </span>
+    </div>`;
+  }).join('') || '<div class="um-empty">还没有别的用户</div>';
+  box.hidden = false;
+  document.getElementById('umUser').focus();
+}
+
+function closeUserModal() {
+  document.getElementById('userModal').hidden = true;
+}
+
+async function createUser() {
+  const nameEl = document.getElementById('umUser');
+  const passEl = document.getElementById('umPass');
+  const adminEl = document.getElementById('umAdmin');
+  const errEl = document.getElementById('umErr');
+  const username = nameEl.value.trim();
+  const password = passEl.value;
+  errEl.textContent = '';
+  if (!username || !password) { errEl.textContent = '用户名和密码都要填'; return; }
   const cr = await fetch(BASE+'api/users', {
     method:'POST', headers:{'Content-Type':'application/json'},
-    body: JSON.stringify({username:parts[0], password:parts[1], is_admin:(parts[2]==='admin')}),
+    body: JSON.stringify({username, password, is_admin: adminEl.checked}),
   });
   const cd = await cr.json().catch(()=>({}));
-  if (!cr.ok) { alert(cd.error || '创建失败'); return; }
-  alert('已创建用户: ' + parts[0]);
+  if (!cr.ok) { errEl.textContent = cd.error || '创建失败'; return; }
+  nameEl.value=''; passEl.value=''; adminEl.checked=false;
+  const r = await fetch(BASE+'api/users');
+  const d = await r.json().catch(()=>({}));
+  openUserModal(d.users||[]);
+}
+
+async function deleteUser(uid) {
+  const username = (UM_USERS && UM_USERS[uid]) || ('id=' + uid);
+  if (!confirm('确定删除用户「' + username + '」？\n\n他的会话会保留（显示为「已注销用户」）。')) return;
+  const dr = await fetch(BASE+'api/users/'+uid, {method:'DELETE'});
+  const dd = await dr.json().catch(()=>({}));
+  if (!dr.ok) { alert(dd.error || '删除失败'); return; }
+  const r = await fetch(BASE+'api/users');
+  const d = await r.json().catch(()=>({}));
+  openUserModal(d.users||[]);
 }
 </script>
 </body>
