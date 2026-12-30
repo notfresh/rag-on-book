@@ -175,6 +175,116 @@ def set_user_pref_branch(user_id: int, repo_id: str, branch: str) -> bool:
         return False
 
 
+def _ensure_favorites_table():
+    """收藏表（2026-12-30 加「收藏按钮」时建的）。
+
+    只存 (user_id, message_id) 两个维度 —— **不存内容副本**：
+    正文在 messages 表里，收藏是"指向"不是"复制"。
+    复制一份的话，原消息删了/会话删了就变成悬空数据。
+
+    message_id 指向 messages.id（全局自增），所以主键是 (user_id, message_id)。
+    """
+    with _db() as c:
+        c.executescript("""
+            CREATE TABLE IF NOT EXISTS favorites (
+                user_id    INTEGER NOT NULL DEFAULT 0,
+                message_id INTEGER NOT NULL,
+                created_at REAL NOT NULL,
+                PRIMARY KEY (user_id, message_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_fav_user ON favorites(user_id, created_at DESC);
+        """)
+
+
+def toggle_favorite(user_id: int, message_id: int) -> bool:
+    """收藏/取消收藏一条消息。返回收藏后的状态（True=已收藏）。
+
+    幂等语义用 INSERT OR IGNORE + 检查行数实现：
+    已收藏 → 删掉（返回 False）；没收藏 → 插入（返回 True）。
+    """
+    _ensure_favorites_table()
+    uid, mid = int(user_id or 0), int(message_id)
+    with _db() as c:
+        cur = c.execute(
+            "INSERT OR IGNORE INTO favorites(user_id, message_id, created_at) "
+            "VALUES(?,?,?)", (uid, mid, time.time()))
+        if cur.rowcount > 0:
+            return True
+        c.execute("DELETE FROM favorites WHERE user_id=? AND message_id=?", (uid, mid))
+        return False
+
+
+def unfavorite(user_id: int, message_id: int) -> bool:
+    """取消收藏。返回是否真的删掉了。
+
+    **跟 toggle 分开** —— toggle 在"没收藏"时会把它加上，
+    而"取消收藏"在没收藏时应该什么都不做。
+    """
+    try:
+        with _db() as c:
+            cur = c.execute("DELETE FROM favorites WHERE user_id=? AND message_id=?",
+                             (int(user_id or 0), int(message_id)))
+            return cur.rowcount > 0
+    except sqlite3.Error:
+        return False
+
+
+def is_favorite(user_id: int, message_id: int) -> bool:
+    """这条消息收藏了吗。"""
+    try:
+        with _db() as c:
+            row = c.execute(
+                "SELECT 1 FROM favorites WHERE user_id=? AND message_id=?",
+                (int(user_id or 0), int(message_id))).fetchone()
+            return row is not None
+    except sqlite3.Error:
+        return False
+
+
+def list_favorite_message_ids(user_id: int) -> set[int]:
+    """这个用户收藏了哪些消息 id。渲染消息时用来标星。
+
+    返回 set 而不是 list —— 前端要的是"在不在里面"。
+    """
+    try:
+        with _db() as c:
+            rows = c.execute(
+                "SELECT message_id FROM favorites WHERE user_id=?",
+                (int(user_id or 0),)).fetchall()
+        return {int(r["message_id"]) for r in rows}
+    except sqlite3.Error:
+        return set()
+
+
+def list_favorites(user_id: int, limit: int = 200) -> list[dict]:
+    """「我的收藏」列表：收藏的消息 + 它所属会话 + 正文摘要。
+
+    正文从 messages 表 JOIN 出来 —— 不在 favorites 表里存副本。
+    原会话被删了 → JOIN 不到 → 这条收藏自然消失（不留悬空数据）。
+    """
+    _ensure_favorites_table()
+    with _db() as c:
+        rows = c.execute(
+            "SELECT f.message_id, f.created_at AS fav_at,"
+            "       m.session_id, m.role, m.content, m.llm_ms,"
+            "       s.title AS session_title, s.book"
+            "  FROM favorites f"
+            "  JOIN messages m ON m.id = f.message_id"
+            "  LEFT JOIN sessions s ON s.id = m.session_id"
+            " WHERE f.user_id=?"
+            " ORDER BY f.created_at DESC LIMIT ?",
+            (int(user_id or 0), int(limit))).fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        content = d.pop("content") or ""
+        # 列表页只给摘要 —— 全量正文要占地方，右边展示时再按 id 取。
+        d["excerpt"] = content[:160]
+        d["content_len"] = len(content)
+        out.append(d)
+    return out
+
+
 def get_or_create_session(sid: str | None, book: str | None = None,
                           user_id: int = 0) -> str:
     """有 sid 就拿，没有就新建。返回 sid。
@@ -238,13 +348,19 @@ def set_session_branch(sid: str, branch: str) -> bool:
         return cur.rowcount > 0
 
 
-def add_message(sid: str, role: str, content: str, hits: list | None = None, llm_ms: int = 0):
+def add_message(sid: str, role: str, content: str, hits: list | None = None,
+                llm_ms: int = 0) -> int:
+    """写一条消息，返回它的 id。
+
+    返回 id 是为了「收藏」—— 前端要拿着 message_id 去收藏。
+    """
     with _db() as c:
-        c.execute(
+        cur = c.execute(
             "INSERT INTO messages(session_id, role, content, hits, llm_ms, ts) VALUES(?,?,?,?,?,?)",
             (sid, role, content, json.dumps(hits or [], ensure_ascii=False), llm_ms, time.time()),
         )
         c.execute("UPDATE sessions SET updated_at=? WHERE id=?", (time.time(), sid))
+        return int(cur.lastrowid)
 
 
 def get_messages(sid: str) -> list[dict]:
