@@ -112,6 +112,69 @@ def _ensure_branch_column():
             c.execute("ALTER TABLE sessions ADD COLUMN branch TEXT DEFAULT ''")
 
 
+def _ensure_user_prefs_table():
+    """建 user_prefs 表（2026-12-30 加「用户级分支偏好」）。
+
+    sessions.branch 是**会话级**的 —— 换个会话就没了。
+    这张表记**用户级**偏好：上次在这个仓库选的分支，换会话也带出来。
+
+    按仓库分别记 —— 不同仓库的默认分支不一样。
+    主键 (user_id, repo_id)。
+    """
+    with _db() as c:
+        c.executescript("""
+            CREATE TABLE IF NOT EXISTS user_prefs (
+                user_id INTEGER NOT NULL DEFAULT 0,
+                repo_id  TEXT NOT NULL,
+                branch   TEXT NOT NULL DEFAULT '',
+                updated_at REAL,
+                PRIMARY KEY (user_id, repo_id)
+            );
+        """)
+
+
+def get_user_pref_branch(user_id: int, repo_id: str) -> str:
+    """用户在这个仓库上次选的分支。空串 = 没记过 / 跟仓库默认走。
+
+    用户不存在或 repo_id 为空 → 空串（调用方自己决定怎么兜底）。
+    """
+    if not repo_id:
+        return ""
+    try:
+        with _db() as c:
+            row = c.execute(
+                "SELECT branch FROM user_prefs WHERE user_id=? AND repo_id=?",
+                (int(user_id or 0), repo_id)).fetchone()
+    except sqlite3.Error:
+        return ""
+    if not row:
+        return ""
+    return row["branch"] or ""
+
+
+def set_user_pref_branch(user_id: int, repo_id: str, branch: str) -> bool:
+    """记下用户在这个仓库选的分支。返回是否写成功。
+
+    branch 空串 = 清掉这个偏好（回到仓库默认分支）。
+    """
+    if not repo_id:
+        return False
+    try:
+        with _db() as c:
+            if branch:
+                c.execute(
+                    "INSERT INTO user_prefs(user_id, repo_id, branch, updated_at) "
+                    "VALUES(?,?,?,?) ON CONFLICT(user_id, repo_id) "
+                    "DO UPDATE SET branch=excluded.branch, updated_at=excluded.updated_at",
+                    (int(user_id or 0), repo_id, branch, time.time()))
+            else:
+                c.execute("DELETE FROM user_prefs WHERE user_id=? AND repo_id=?",
+                          (int(user_id or 0), repo_id))
+        return True
+    except sqlite3.Error:
+        return False
+
+
 def get_or_create_session(sid: str | None, book: str | None = None,
                           user_id: int = 0) -> str:
     """有 sid 就拿，没有就新建。返回 sid。
@@ -140,6 +203,16 @@ def get_session_owner(sid: str) -> int | None:
     with _db() as c:
         row = c.execute("SELECT user_id FROM sessions WHERE id=?", (sid,)).fetchone()
     return row["user_id"] if row else None
+
+
+def get_session_book(sid: str) -> str:
+    """会话绑定的 book（rag-on-book 是书名，gitchat 是 repo_id）。
+
+    会话不存在 → 空串。
+    """
+    with _db() as c:
+        row = c.execute("SELECT book FROM sessions WHERE id=?", (sid,)).fetchone()
+    return (row["book"] or "") if row else ""
 
 
 def get_session_branch(sid: str) -> str:
@@ -254,6 +327,7 @@ init_db()
 _ensure_book_column()
 _ensure_user_id_column()      # 存量会话补 user_id=0（无归属）—— 2026-12-28
 _ensure_branch_column()       # 存量会话补 branch（当前分析分支）—— 2026-12-29
+_ensure_user_prefs_table()    # 用户级分支偏好表（跨会话带出分支）—— 2026-12-30
 users_mod.init_db()           # 用户表（两个应用共用一份）
 shares.init_db()              # 分享快照表（启动时建 —— 不然 user_id 列的迁移会漏掉）
 # 确保 admin 存在 —— 没设 ADMIN_PASSWORD 时随机生成并打印一次。
